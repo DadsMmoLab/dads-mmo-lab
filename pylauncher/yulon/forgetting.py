@@ -107,27 +107,71 @@ NETWORK_APPLY_WRITES_ALONE = (
 
 
 def engine_mismatch_refusal(was: str, now: str) -> str:
-    """Why an install made under one container engine is refused under the other (T887).
+    """Why an install made under one container engine is refused under another (T887).
 
-    `was` and `now` are `"Docker"` or `"Podman"`: the engine the record names
-    and the engine this process resolves. No commands, only the switch-back.
+    `was` and `now` are human-readable runtime names (`"Docker"`, `"Docker Rootless"`,
+    `"OrbStack"`, `"Podman"`). No commands, only the switch-back.
     """
     return (
         f"This server was set up with {was}, and Yu'lon is now using {now}. Switch back "
-        f"to {was} to use it."
+        f"to {was} in Settings to use it."
     )
 
 
-def engine_unknown_refusal() -> str:
-    """Why a server whose install record cannot be read is refused under Podman (T887).
+def engine_unknown_refusal(now: str = "Podman") -> str:
+    """Why a server whose install record cannot be read is refused under a non-default engine.
 
     The record says which engine made the server; unread, Yu'lon cannot tell whether
-    Podman holds its containers, so it refuses rather than guess. No commands.
+    `now` holds its containers, so it refuses rather than guess. No commands.
     """
     return (
-        "Yu'lon could not read how this server was set up, so it cannot tell whether it "
-        "belongs to Podman. Switch back to Docker to use it."
+        f"Yu'lon could not read how this server was set up, so it cannot tell whether it "
+        f"belongs to {now}. Switch back to Docker to use it."
     )
+
+
+def engine_unrecognised_refusal(recorded: str) -> str:
+    """Why a server record naming an engine this Yu'lon does not know is refused."""
+    return (
+        f"This server was set up with a container runtime this version of Yu'lon does not "
+        f"recognise ({recorded}). Update Yu'lon to use it."
+    )
+
+
+def engine_sentence(server_dir: Path, *, wsl_distro: str | None = None) -> str | None:
+    """Engine-mismatch refusal for `server_dir`'s install record, or None when allowed.
+
+    Shared by WoW (`ControllerServices`), single-container (`SingleController`),
+    and stack (`StackController`) servers. Never inspects or refuses WSL-resident
+    servers (`wsl_distro is not None`).
+    """
+    if wsl_distro is not None:
+        return None
+    from yulon import engine as engine_seam
+    from yulon.catalog import native
+
+    try:
+        record = native.read_state(server_dir, valid=())
+    except OSError:
+        record = None
+        unknown = True
+    else:
+        unknown = record is None and (server_dir / native.STATE_FILE).exists()
+    if record is None:
+        if unknown:
+            if engine_seam.is_podman():
+                return engine_unknown_refusal("Podman")
+            active = engine_seam.resolve()
+            if active != "docker":
+                return engine_unknown_refusal(engine_seam.display_name(active))
+        return None
+    was = record.engine or "docker"
+    if was not in engine_seam.KNOWN_ENGINES:
+        return engine_unrecognised_refusal(was)
+    now = engine_seam.resolve()
+    if was == now:
+        return None
+    return engine_mismatch_refusal(engine_seam.display_name(was), engine_seam.display_name(now))
 
 
 # What a Backup, Restore or Apply refused by `docker.maintenance_lease()` is told: the running

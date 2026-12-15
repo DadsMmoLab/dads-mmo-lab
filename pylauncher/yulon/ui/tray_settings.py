@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -30,7 +31,14 @@ from PySide6.QtWidgets import (
 from yulon import autostart, ui_settings
 from yulon.log import get_logger
 from yulon.ui.gamepad import BACK_CLOSES
+from yulon.ui.help_places import (
+    DISCORD_INVITE_URL,
+    JOIN_DISCORD_BUTTON,
+    JOIN_DISCORD_PURPOSE,
+    open_external_url,
+)
 from yulon.ui.icons import dadcraft_icon
+from yulon.ui.runtime_view import RuntimeManagementPanel
 from yulon.ui.theme import (
     OPEN_THEMES_FOLDER_BUTTON,
     THEME_COMBO,
@@ -136,8 +144,7 @@ class TraySwitches(QWidget):
             except OSError as exc:
                 logger.warning(f"tray: could not turn start-at-sign-in off: {exc}")
                 self._said_problem = (
-                    f"Could not turn starting at sign-in off ({exc}), so Yu'lon stays in "
-                    "the tray."
+                    f"Could not turn starting at sign-in off ({exc}), so Yu'lon stays in the tray."
                 )
                 self._set_quietly(self.keep, True)
                 self._settle()
@@ -201,14 +208,26 @@ class TraySettingsDialog(QDialog):
         self.keep = self.switches.keep
         self.sign_in = self.switches.sign_in
         self.note = self.switches.note
+        column.addWidget(self.switches)
+
+        footer_row = QHBoxLayout()
+        self.join_discord_button = QPushButton(JOIN_DISCORD_BUTTON, self)
+        self.join_discord_button.setObjectName("tray-settings-join-discord")
+        self.join_discord_button.setToolTip(JOIN_DISCORD_PURPOSE)
+        self.join_discord_button.clicked.connect(
+            lambda _checked=False: open_external_url(self, DISCORD_INVITE_URL, context="Settings")
+        )
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
         buttons.rejected.connect(self.close)
-        column.addWidget(self.switches)
-        column.addWidget(buttons)
+        footer_row.addWidget(self.join_discord_button, 0)
+        footer_row.addStretch(1)
+        footer_row.addWidget(buttons, 0)
+        column.addLayout(footer_row)
 
         self.theme_combo.currentIndexChanged.connect(self._theme_changed)
         tray.settings_changed.connect(self._read_theme)
         self._read_theme()
+        self._tint_dialog_icons(self.current_theme())
         apply_dadcraft_theme(self, theme_name=self.current_theme())
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802 - Qt's own name
@@ -230,6 +249,11 @@ class TraySettingsDialog(QDialog):
         raw = data if isinstance(data, str) else self.theme_combo.currentText()
         return normalize_theme_name(raw)
 
+    def _tint_dialog_icons(self, theme_name: str) -> None:
+        spec = get_theme(theme_name)
+        icon_color = spec.text_primary if spec.is_light else spec.text_gold
+        self.join_discord_button.setIcon(dadcraft_icon("discord", icon_color, 14))
+
     def _read_theme(self) -> None:
         current = getattr(self.tray, "theme", None) or ui_settings.load_ui_settings().theme
         normalized = normalize_theme_name(current)
@@ -238,6 +262,7 @@ class TraySettingsDialog(QDialog):
             self.theme_combo.blockSignals(True)
             self.theme_combo.setCurrentIndex(index)
             self.theme_combo.blockSignals(False)
+        self._tint_dialog_icons(normalized)
         apply_dadcraft_theme(self, theme_name=normalized)
 
     def _theme_changed(self, _index: int) -> None:
@@ -247,6 +272,7 @@ class TraySettingsDialog(QDialog):
             ok = bool(remember(chosen))
         else:
             ok = ui_settings.remember_theme(chosen)
+        self._tint_dialog_icons(chosen)
         apply_dadcraft_theme(self, theme_name=chosen)
         if not ok:
             self.switches._said_problem = (
@@ -296,12 +322,14 @@ class SettingsView(QWidget):
 
     theme_selected = Signal(str)
     logs_requested = Signal()
+    runtime_switched = Signal(str)
 
     def __init__(
         self,
         initial_theme: str | QWidget | None = None,
         *,
         on_theme_changed: Callable[[str], bool] | None = None,
+        auto_refresh_runtime: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         resolved_parent = (
@@ -330,14 +358,23 @@ class SettingsView(QWidget):
         self._tray: YulonTray | _WindowTrayAdapter = self._adapter
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(16, 12, 16, 12)
-        outer.setSpacing(12)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        heading = QLabel("Settings", self)
+        scroll = QScrollArea(self)
+        scroll.setObjectName("settings-scroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget(scroll)
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(16, 12, 16, 12)
+        content_layout.setSpacing(12)
+
+        heading = QLabel("Settings", content)
         heading.setObjectName("section-title")
-        outer.addWidget(heading)
+        content_layout.addWidget(heading)
 
-        card = QFrame(self)
+        card = QFrame(content)
         card.setObjectName("panel")
         card.setMaximumWidth(960)
         self._card = card
@@ -388,12 +425,27 @@ class SettingsView(QWidget):
             "Open Yu'lon's diagnostic logs and save a support file when something goes wrong"
         )
         self.open_logs_button.clicked.connect(self.logs_requested.emit)
+        self.join_discord_button = QPushButton(JOIN_DISCORD_BUTTON, card)
+        self.join_discord_button.setObjectName("settings-join-discord")
+        self.join_discord_button.setToolTip(JOIN_DISCORD_PURPOSE)
+        self.join_discord_button.clicked.connect(self.open_discord)
         self._actions_row.addWidget(self.open_logs_button)
+        self._actions_row.addWidget(self.join_discord_button)
         self._actions_row.addStretch(1)
         card_layout.addLayout(self._actions_row)
 
-        outer.addWidget(card)
-        outer.addStretch(1)
+        content_layout.addWidget(card)
+
+        self.runtime_panel = RuntimeManagementPanel(
+            auto_refresh=auto_refresh_runtime,
+            parent=content,
+        )
+        self.runtime_panel.runtime_switched.connect(self.runtime_switched.emit)
+        content_layout.addWidget(self.runtime_panel)
+
+        content_layout.addStretch(1)
+        scroll.setWidget(content)
+        outer.addWidget(scroll, 1)
 
         self.keep = self.switches.keep
         self.sign_in = self.switches.sign_in
@@ -429,12 +481,22 @@ class SettingsView(QWidget):
         )
         self.setProperty("yulon_theme", resolved)
         self.set_current_theme(resolved)
+        self.runtime_panel.apply_theme(resolved)
+
+    def busy_reason(self) -> str | None:
+        """Non-None while an engine lifecycle or cleanup action is running in Settings."""
+        return self.runtime_panel.busy_reason()
+
+    def shutdown(self, timeout_ms: int = 5000) -> None:
+        """Stop and join any runtime probe job before tearing down the window."""
+        self.runtime_panel.shutdown(timeout_ms)
 
     def _update_swatches_and_icons(self, theme_name: str) -> None:
         spec = get_theme(theme_name)
         icon_color = spec.text_primary if spec.is_light else spec.text_gold
         self.open_themes_button.setIcon(dadcraft_icon("folder", icon_color, 14))
         self.open_logs_button.setIcon(dadcraft_icon("terminal", icon_color, 14))
+        self.join_discord_button.setIcon(dadcraft_icon("discord", icon_color, 14))
         tokens = (spec.bg_dark, spec.bg_panel, spec.accent_bright, spec.uncommon, spec.danger)
         for swatch, color in zip(self.theme_swatches, tokens, strict=False):
             swatch.setStyleSheet(
@@ -451,6 +513,10 @@ class SettingsView(QWidget):
         folder = sync_user_themes()
         self.refresh_themes()
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def open_discord(self) -> None:
+        """Open the Dad's MMO Lab Discord invite in the user's web browser."""
+        open_external_url(self, DISCORD_INVITE_URL, context="Settings")
 
     def refresh_themes(self, *, seed_user_dir: bool = False) -> None:
         """Reload the theme dropdown from bundled and user `.json` theme files."""

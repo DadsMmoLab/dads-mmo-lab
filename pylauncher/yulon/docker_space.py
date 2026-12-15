@@ -36,7 +36,9 @@ image is named `-rollback`, not dangling, until the build ends).
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -379,6 +381,47 @@ def carry_out(
         raise _refusal_class()(f"{exc} Nothing was removed.") from exc
 
 
+_GLOBAL_SPACE_LOCK = threading.Lock()
+"""Serializes global (Settings-initiated) container cleanup and space runs."""
+
+
+@contextmanager
+def global_space_lock(on_busy: Callable[[], Exception]) -> Iterator[None]:
+    """Acquire the instance-wide cleanup lock, or raise `on_busy()` if held."""
+    if not _GLOBAL_SPACE_LOCK.acquire(blocking=False):
+        raise on_busy()
+    try:
+        yield
+    finally:
+        _GLOBAL_SPACE_LOCK.release()
+
+
+def carry_out_global(choice: Choice, *, wsl_distro: str | None = None) -> Freed:
+    """Free `old_builds` and/or `cache` globally (Settings panel, no single server folder).
+
+    Checks `build_press_refusal()` before and inside `_GLOBAL_SPACE_LOCK`, then
+    runs `_free_under_the_lease()` with `kept_build=None` so per-server parked
+    builds, live tags, and volumes remain untouched.
+    """
+    if not (choice.cache or choice.old_builds):
+        return Freed(())
+    Refusal = _refusal_class()
+    refused = build_press_refusal()
+    if refused is not None:
+        raise Refusal(refused)
+    with global_space_lock(
+        lambda: Refusal(f"{forgetting.FREE_DOCKER_SPACE_HOLDS} Nothing was removed.")
+    ):
+        refused = build_press_refusal()
+        if refused is not None:
+            raise Refusal(refused)
+        return _free_under_the_lease(
+            Choice(cache=choice.cache, old_builds=choice.old_builds, kept_build=False),
+            None,
+            wsl_distro,
+        )
+
+
 def _holder_refusal(holder: docker.ServerHolder, server_dir: Path) -> str:
     label = server_dir.name or "this server"
     if holder.ours and not holder.here and holder.live_here() is not True:
@@ -450,10 +493,7 @@ def _free_under_the_lease(
                     logger.warning(
                         f"{build.image_id} could not be removed ({said}); left for a later pass"
                     )
-            line = (
-                f"Yu'lon's old untagged builds: removed {removed}, "
-                f"up to {gb_text(freed_bytes)}."
-            )
+            line = f"Yu'lon's old untagged builds: removed {removed}, up to {gb_text(freed_bytes)}."
             if held:
                 line += f" {held} still used by a container {'was' if held == 1 else 'were'} left."
             if failed:

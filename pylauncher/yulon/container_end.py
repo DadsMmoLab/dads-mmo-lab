@@ -29,6 +29,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
+from pathlib import Path
 
 from yulon import runner
 from yulon.log import get_logger
@@ -39,8 +40,8 @@ logger = get_logger(__name__)
 def on_docker_desktop() -> bool:
     """Is the player's Docker the one with a Containers list to remove a container in?
 
-    Windows and macOS run Docker Desktop. On Linux the engine is most often a
-    distribution's own (docker.io, Docker CE) with no window at all: measured on
+    Windows and macOS run Docker Desktop (or OrbStack on macOS). On Linux the engine is
+    most often a distribution's own (docker.io, Docker CE) with no window at all: measured on
     yulon-ubuntu2 2026-10-07, where the sentences below sent the player to a Docker
     Desktop list that was not there. There the command is the way.
     """
@@ -54,6 +55,10 @@ def remove_it() -> str:
     rule that a command the player has to type stands on its own line is read where the
     line is made (T296).
     """
+    from yulon import engine as engine_seam
+
+    if sys.platform == "darwin" and engine_seam.is_orbstack():
+        return "Remove it in OrbStack's Containers list, or run this:"
     if on_docker_desktop():
         return "Remove it in Docker Desktop's Containers list, or run this:"
     return "Remove it by running this:"
@@ -90,6 +95,15 @@ daemon, and a daemon that does not answer must not hold a Stop's run open.
 """
 
 
+def _launcher_env(launcher: Sequence[str]) -> dict[str, str] | None:
+    """Target env for a local `docker` launcher; None for a `wsl` prefix or default target."""
+    if not launcher or Path(launcher[0]).stem.lower() == "wsl":
+        return None
+    from yulon import platform
+
+    return platform.docker_env()
+
+
 def remove_once(launcher: Sequence[str], name: str) -> str:
     """One `docker rm -f -v name`: `REMOVED`, `GONE`, or the refusal in words (T240).
 
@@ -101,8 +115,17 @@ def remove_once(launcher: Sequence[str], name: str) -> str:
     named one: the AzerothCore images declare VOLUME paths of their own, and
     `--rm`'s removal is what a crash never gave them.
     """
+    target_env = _launcher_env(launcher)
     try:
-        done = runner.run([*launcher, "rm", "-f", "-v", name], timeout=END_CONTAINER_TIMEOUT)
+        done = (
+            runner.run(
+                [*launcher, "rm", "-f", "-v", name],
+                timeout=END_CONTAINER_TIMEOUT,
+                env=target_env,
+            )
+            if target_env is not None
+            else runner.run([*launcher, "rm", "-f", "-v", name], timeout=END_CONTAINER_TIMEOUT)
+        )
     except OSError as exc:
         return str(exc)
     said = done.stderr.lower()
@@ -132,7 +155,12 @@ def create(
     Raises:
         OSError: the docker CLI could not be started.
     """
-    made = runner.run([*launcher, *argv], timeout=CREATE_TIMEOUT)
+    target_env = _launcher_env(launcher)
+    made = (
+        runner.run([*launcher, *argv], timeout=CREATE_TIMEOUT, env=target_env)
+        if target_env is not None
+        else runner.run([*launcher, *argv], timeout=CREATE_TIMEOUT)
+    )
     if not runner.timed_out(made):
         return made, None
     logger.warning(f"docker create of the {what} container {name} did not answer in time")

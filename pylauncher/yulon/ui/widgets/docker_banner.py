@@ -9,7 +9,7 @@ own visibility rules.
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QFrame, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from yulon.docker_advice import Advice
@@ -18,11 +18,22 @@ from yulon.ui.widgets.flow_layout import flow_bar
 
 BANNER_NAME = "docker-banner"
 OPEN_DOCKER_DESKTOP = "Open Docker Desktop"
+OPEN_ORBSTACK = "Open OrbStack"
+START_DOCKER_ROOTLESS = "Start Docker Rootless"
+MANAGE_RUNTIMES = "Runtime settings…"
 TRY_AGAIN = "Try again"
+
+_ACTION_LABELS: dict[str, str] = {
+    "open-desktop": OPEN_DOCKER_DESKTOP,
+    "open-orbstack": OPEN_ORBSTACK,
+    "start-rootless": START_DOCKER_ROOTLESS,
+}
 
 
 class DockerBanner(QFrame):
     """An amber-bordered box: a title, the advice, a press row, and a line for a press's answer."""
+
+    settings_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -44,9 +55,13 @@ class DockerBanner(QFrame):
         )
         self.open_button = QPushButton(OPEN_DOCKER_DESKTOP, self)
         self.open_button.setProperty("primary", True)
+        self.settings_button = QPushButton(MANAGE_RUNTIMES, self)
+        self.settings_button.setVisible(False)
+        self.settings_button.clicked.connect(self.settings_requested.emit)
         self.retry_button = QPushButton(TRY_AGAIN, self)
         self.presses = flow_bar(self)
         self.presses.flow().addWidget(self.open_button)
+        self.presses.flow().addWidget(self.settings_button)
         self.presses.flow().addWidget(self.retry_button)
         # What the last Open Docker Desktop press came back with; hidden while empty.
         self.note_label = QLabel("", self)
@@ -76,8 +91,12 @@ class DockerBanner(QFrame):
         flow.addWidget(button)
         flow.addWidget(self.retry_button)
 
+    def set_runtime_settings_enabled(self, enabled: bool) -> None:
+        """Show the quick jump to Runtime Settings once a host connects `settings_requested`."""
+        self._has_settings_jump = enabled
+
     def show_advice(self, advice: Advice) -> None:
-        """Say `advice`, with Open Docker Desktop only where it is the press.
+        """Say `advice`, showing the runtime start/open action where applicable.
 
         A press's answer is about the advice it was pressed under: it stays
         while the polls repeat the same failure and goes when the failure changes.
@@ -86,7 +105,11 @@ class DockerBanner(QFrame):
             self.say("")
         self.title_label.setText(advice.title)
         self.body_label.setText(advice.body)
-        self.open_button.setVisible(advice.action == "open-desktop")
+        label = _ACTION_LABELS.get(advice.action or "")
+        if label is not None:
+            self.open_button.setText(label)
+        self.open_button.setVisible(label is not None)
+        self.settings_button.setVisible(bool(getattr(self, "_has_settings_jump", False)))
         self.setVisible(True)
 
     def say(self, text: str) -> None:

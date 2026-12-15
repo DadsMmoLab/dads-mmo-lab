@@ -265,6 +265,8 @@ class AlfState:
     enabled: bool | None = None
     block_all: bool | None = None
     docker_backend: AlfAppStatus | None = None
+    runtime_label: str = "Docker Desktop (com.docker.backend)"
+    short_label: str = "Docker Desktop"
 
     def describe(self) -> str:
         """One status line for the Networking tab. Lives here: it is a platform fact.
@@ -288,21 +290,21 @@ class AlfState:
         unread = "" if self.block_all is not None else ' (could not read the "block all" setting)'
         if self.docker_backend == "allowed":
             return (
-                "macOS firewall: on — Docker Desktop (com.docker.backend) is allowed to receive "
+                f"macOS firewall: on — {self.runtime_label} is allowed to receive "
                 "incoming connections." + unread
             )
         if self.docker_backend == "blocked":
             return (
-                "macOS firewall: on — Docker Desktop (com.docker.backend) is BLOCKED from "
+                f"macOS firewall: on — {self.runtime_label} is BLOCKED from "
                 "receiving incoming connections." + unread
             )
         if self.docker_backend == "unlisted":
             return (
-                "macOS firewall: on — Docker Desktop is not in the allow list yet; macOS will "
+                f"macOS firewall: on — {self.short_label} is not in the allow list yet; macOS will "
                 "decide the first time the server listens." + unread
             )
         return (
-            "macOS firewall: on — could not read whether Docker Desktop is allowed "
+            f"macOS firewall: on — could not read whether {self.short_label} is allowed "
             "(unchecked — not a pass)." + unread
         )
 
@@ -362,9 +364,21 @@ def detect_alf_state(run: RunCmd | None = None, docker_backend: Path | None = No
     # today's only caller happens to be on a worker thread, which is the
     # caller's property, not this function's (review, 2026-08-24).
     do: RunCmd = run if run is not None else (lambda argv: runner.run(argv, timeout=5.0))
-    app = docker_backend if docker_backend is not None else _DOCKER_BACKEND
+    from yulon import engine as engine_seam
+
+    using_orbstack = docker_backend is None and engine_seam.is_orbstack()
+    if docker_backend is not None:
+        app = docker_backend
+    elif using_orbstack:
+        app = find_orbstack() or Path("/Applications/OrbStack.app")
+    else:
+        app = _DOCKER_BACKEND
+    runtime_label = (
+        "OrbStack (OrbStack.app)" if using_orbstack else "Docker Desktop (com.docker.backend)"
+    )
+    short_label = "OrbStack" if using_orbstack else "Docker Desktop"
     if not _SOCKETFILTERFW.is_file():
-        return AlfState()
+        return AlfState(runtime_label=runtime_label, short_label=short_label)
 
     # Each field is matched three ways, not two. "The command succeeded" is not
     # the same as "the output was recognised", and collapsing them is how a
@@ -395,7 +409,13 @@ def detect_alf_state(run: RunCmd | None = None, docker_backend: Path | None = No
             status = "allowed"
         elif "blocked" in app_said:
             status = "blocked"
-    return AlfState(enabled=enabled, block_all=blocked_all, docker_backend=status)
+    return AlfState(
+        enabled=enabled,
+        block_all=blocked_all,
+        docker_backend=status,
+        runtime_label=runtime_label,
+        short_label=short_label,
+    )
 
 
 def alf_unblock_commands(app: Path | None = None) -> list[list[str]]:
@@ -406,7 +426,17 @@ def alf_unblock_commands(app: Path | None = None) -> list[list[str]]:
     have their own history of being ignored under management policy — so even a
     zero exit could not honestly be reported as done. The user runs it.
     """
-    return [[str(_SOCKETFILTERFW), "--unblockapp", str(app or _DOCKER_BACKEND)]]
+    if app is None:
+        from yulon import engine as engine_seam
+
+        target_app = (
+            (find_orbstack() or Path("/Applications/OrbStack.app"))
+            if engine_seam.is_orbstack()
+            else _DOCKER_BACKEND
+        )
+    else:
+        target_app = app
+    return [[str(_SOCKETFILTERFW), "--unblockapp", str(target_app)]]
 
 
 @dataclass(frozen=True)
@@ -1488,6 +1518,17 @@ DOCKER_DESKTOP_MAC_URLS: dict[str, str] = {
     "arm64": "https://desktop.docker.com/mac/main/arm64/Docker.dmg",
     "x86_64": "https://desktop.docker.com/mac/main/amd64/Docker.dmg",
 }
+ORBSTACK_MAC_URLS: dict[str, str] = {
+    "arm64": "https://orbstack.dev/download/stable/latest/arm64",
+    "x86_64": "https://orbstack.dev/download/stable/latest/amd64",
+}
+_MANUAL_ORBSTACK = "Download and install OrbStack by hand: https://orbstack.dev/download"
+MACOS_RUNTIME_QUESTION = (
+    "Yu'lon can run your server's containers on OrbStack (recommended — lighter and faster on "
+    "macOS) or on Docker Desktop.\n"
+    "\n"
+    "Use OrbStack for this server? Answer y for OrbStack, or n for Docker Desktop (y/n): "
+)
 _DOCKER_READY_TIMEOUT_SECONDS = 180.0
 _DOCKER_READY_POLL_SECONDS = 3.0
 # How long one `docker info` may take before it is treated as no answer. Ten
@@ -1593,16 +1634,21 @@ class _DefaultRunner:
     policy, which `ensure_docker()` already promises not to touch.
     """
 
-    def __init__(self, env: dict[str, str] | None = None) -> None:
+    def __init__(self, env: dict[str, str] | None = None, *, follow_target: bool = False) -> None:
         self._env = env
+        self._follow_target = follow_target
+
+    def _effective_env(self) -> dict[str, str] | None:
+        if not self._follow_target:
+            return self._env
+        return docker_env(self._env)
 
     def __call__(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
-        return runner.run(argv, env=self._env)
+        return runner.run(argv, env=self._effective_env())
 
     def bounded(self, seconds: float) -> RunCmd:
         """The same runner, with `seconds` as the child's deadline."""
-        env = self._env
-        return lambda argv: runner.run(argv, env=env, timeout=seconds)
+        return lambda argv: runner.run(argv, env=self._effective_env(), timeout=seconds)
 
 
 def _bounded(do: RunCmd, seconds: float) -> RunCmd:
@@ -1724,16 +1770,32 @@ def _macos_docker_bins() -> tuple[Path, ...]:
     )
 
 
-def _macos_docker_programs() -> tuple[str, ...]:
-    """Absolute `docker` paths to try when the live PATH holds none (macOS).
+def _macos_orbstack_bins() -> tuple[Path, ...]:
+    """Where OrbStack's bundled CLI (`docker`, `orbctl`) lives on macOS."""
+    from yulon import engine as engine_seam
 
-    Same shape as `_windows_docker_programs()`, and `()` the moment plain
-    `docker` resolves, so a launcher started from a terminal pays nothing.
-    """
-    if _which("docker") is not None:
+    return tuple(app / "Contents" / "MacOS" / "xbin" for app in engine_seam.orbstack_app_paths())
+
+
+def _macos_docker_programs() -> tuple[str, ...]:
+    """Absolute `docker` paths to try when the live PATH holds none or switches runtimes."""
+    from yulon import engine as engine_seam
+
+    pref = engine_seam.configured_preference()
+    explicit_macos = engine_seam.is_orbstack() or pref == "docker-desktop"
+    if not explicit_macos and _which("docker") is not None:
         return ()
-    found = [str(d / "docker") for d in _macos_docker_bins() if (d / "docker").is_file()]
-    if found:
+    desktop_bins = _macos_docker_bins()
+    orb_bins = _macos_orbstack_bins()
+    ordered = (
+        (*orb_bins, *desktop_bins) if engine_seam.is_orbstack() else (*desktop_bins, *orb_bins)
+    )
+    found: list[str] = []
+    for directory in ordered:
+        candidate = str(directory / "docker")
+        if candidate not in found and Path(candidate).is_file():
+            found.append(candidate)
+    if found and _which("docker") is None:
         logger.info(f"docker is not on this process's PATH; found it at {found[0]}")
     return tuple(found)
 
@@ -1788,6 +1850,18 @@ def docker_programs() -> tuple[str, ...]:
     """
     here = detect()
     if here == "macos":
+        from yulon import engine as engine_seam
+
+        if engine_seam.is_orbstack():
+            xbin = engine_seam.orbstack_xbin()
+            if xbin is not None and (xbin / "docker").is_file():
+                rest = [p for p in _macos_docker_programs() if p != str(xbin / "docker")]
+                return (str(xbin / "docker"), "docker", *rest)
+        if engine_seam.configured_preference() == "docker-desktop":
+            desk = Path("/Applications/Docker.app/Contents/Resources/bin/docker")
+            if desk.is_file():
+                rest = [p for p in _macos_docker_programs() if p != str(desk)]
+                return (str(desk), "docker", *rest)
         return ("docker", *_macos_docker_programs())
     if here != "windows":
         from yulon import engine as engine_seam
@@ -1896,6 +1970,45 @@ def docker_program() -> str | None:
             _resolved_docker_cli = candidate
             return candidate
     return None
+
+
+def clear_docker_program_cache() -> None:
+    """Forget the cached CLI path when switching container runtimes."""
+    global _resolved_docker_cli
+    _resolved_docker_cli = None
+
+
+def _wsl_needs_sanitized_env() -> bool:
+    """True when host `DOCKER_HOST` or `DOCKER_CONTEXT` must be kept out of WSL."""
+    if os.environ.get("DOCKER_HOST") or os.environ.get("DOCKER_CONTEXT"):
+        return True
+    wslenv = os.environ.get("WSLENV", "")
+    return any(
+        part.split("/", 1)[0] in ("DOCKER_HOST", "DOCKER_CONTEXT")
+        for part in wslenv.split(":")
+        if part
+    )
+
+
+def docker_env(
+    extra: Mapping[str, str] | None = None,
+    *,
+    wsl_distro: str | None = None,
+) -> dict[str, str] | None:
+    """Subprocess-local environment for `docker` invocations, or None when unchanged.
+
+    For `wsl_distro` installs, delegates to `wsl_env()` whenever `extra` is given
+    or host `DOCKER_HOST` / `DOCKER_CONTEXT` must be stripped so host endpoints
+    never leak into the WSL distro. For local installs, applies
+    `engine.current_target()`. Returns `None` when no env override is needed.
+    """
+    if wsl_distro is not None:
+        if extra is None and not _wsl_needs_sanitized_env():
+            return None
+        return wsl_env(dict(extra) if extra is not None else None)
+    from yulon import engine as engine_seam
+
+    return engine_seam.current_target().apply_to_env(extra)
 
 
 def _adopt_cli_directory(program: str) -> None:
@@ -2048,14 +2161,28 @@ def wsl_env(extra: dict[str, str] | None = None, *, paths: Collection[str] = ())
 
     An existing `WSLENV` is extended rather than replaced - it may be carrying
     somebody else's flags, and the separator is `:` even on Windows because
-    `WSLENV` is read by the Linux side.
+    `WSLENV` is read by the Linux side. Host-side `DOCKER_HOST` / `DOCKER_CONTEXT`
+    values are never exported into WSL unless explicitly passed in `extra`.
     """
     env = dict(os.environ)
     names = list(extra or ())
+    if "DOCKER_HOST" not in names:
+        env.pop("DOCKER_HOST", None)
+    if "DOCKER_CONTEXT" not in names:
+        env.pop("DOCKER_CONTEXT", None)
     env.update(extra or {})
+    existing = [
+        part
+        for part in env.get("WSLENV", "").split(":")
+        if part and part.split("/", 1)[0] not in ("DOCKER_HOST", "DOCKER_CONTEXT")
+    ]
     if not names:
+        if "WSLENV" in env:
+            if existing:
+                env["WSLENV"] = ":".join(existing)
+            else:
+                env.pop("WSLENV", None)
         return env
-    existing = [part for part in env.get("WSLENV", "").split(":") if part]
     for name in names:
         if name in paths:
             existing = [part for part in existing if part.split("/", 1)[0] != name]
@@ -2219,7 +2346,7 @@ def docker_ready(run: RunCmd | None = None, *, timeout: float = _DOCKER_PROBE_SE
     through its bare no-argument form, and a caller who forgets to ask for a
     deadline is exactly the caller who needs one.
     """
-    do = run if run is not None else _DefaultRunner()
+    do = run if run is not None else _DefaultRunner(follow_target=True)
     deadline = time.monotonic() + timeout
     for program in docker_programs():
         left = deadline - time.monotonic()
@@ -2283,7 +2410,7 @@ def compose_version(
     shared, bounded budget. None is "not established", never "too old": a Compose
     whose answer this cannot read is left to say for itself what is wrong.
     """
-    do = run if run is not None else _DefaultRunner()
+    do = run if run is not None else _DefaultRunner(follow_target=True)
     deadline = time.monotonic() + timeout
     for program in docker_programs():
         left = deadline - time.monotonic()
@@ -2553,7 +2680,7 @@ def compose_ready(run: RunCmd | None = None, *, timeout: float = _DOCKER_PROBE_S
     # never reaches the subprocess. This probe claimed to be "shaped exactly like
     # docker_ready()" while differing in the one line that made it safe, and a
     # hung Docker CLI would have stalled the whole preflight (review, 2026-09-13).
-    do = run if run is not None else _DefaultRunner()
+    do = run if run is not None else _DefaultRunner(follow_target=True)
     deadline = time.monotonic() + timeout
     for program in docker_programs():
         left = deadline - time.monotonic()
@@ -3113,6 +3240,259 @@ def docker_engine_commands(pm: PackageManager, *, steamos: bool) -> list[list[st
     return [*install, ["systemctl", "enable", "--now", "docker"]]
 
 
+def docker_rootless_commands(pm: PackageManager, *, steamos: bool) -> list[list[str]]:
+    """The (sudo-less) package commands that install Docker Rootless prerequisites via `pm`.
+
+    Never enables the rootful system `docker.service` and never joins the
+    `docker` group: the daemon runs per-user via `dockerd-rootless.sh` under
+    `systemctl --user`. On Debian/Ubuntu (`apt`), `docker.io`'s package script
+    auto-starts the system service on first install, so `systemctl disable --now`
+    stops that idle root daemon immediately afterwards when setting up a clean
+    machine. Every package name stays inside each distro's own repository world
+    (Fedora `moby-engine` + `slirp4netns` + `fuse-overlayfs` + `shadow-utils`;
+    Arch/SteamOS `docker` + `rootlesskit` + `slirp4netns` + `fuse-overlayfs`).
+    """
+    install: list[list[str]]
+    if pm == "pacman":
+        install = [
+            [
+                "pacman",
+                "-Sy",
+                "--noconfirm",
+                "docker",
+                "docker-compose",
+                "docker-buildx",
+                "rootlesskit",
+                "slirp4netns",
+                "fuse-overlayfs",
+            ]
+        ]
+        if steamos:
+            install = [["steamos-readonly", "disable"], *install, ["steamos-readonly", "enable"]]
+        return install
+    if pm == "apt":
+        return [
+            ["apt-get", "update"],
+            [
+                "apt-get",
+                "install",
+                "-y",
+                "docker.io",
+                "docker-compose-v2",
+                "docker-buildx",
+                "uidmap",
+                "slirp4netns",
+                "dbus-user-session",
+                "fuse-overlayfs",
+            ],
+            ["systemctl", "disable", "--now", "docker.service", "docker.socket"],
+        ]
+    if pm == "dnf":
+        return [
+            [
+                "dnf",
+                "-y",
+                "install",
+                "moby-engine",
+                "docker-compose",
+                "docker-buildx",
+                "slirp4netns",
+                "fuse-overlayfs",
+                "shadow-utils",
+            ]
+        ]
+    return [
+        [
+            "zypper",
+            "--non-interactive",
+            "install",
+            "docker",
+            "docker-compose",
+            "slirp4netns",
+            "fuse-overlayfs",
+            "shadow",
+        ]
+    ]
+
+
+MIN_SUBID_COUNT = 65536
+"""Minimum subordinate UID/GID span Docker Rootless requires (`newuidmap`/`newgidmap`)."""
+
+SUBID_DEFAULT_START = 100000
+
+
+@dataclass(frozen=True)
+class SubidAllocation:
+    """Result of inspecting `/etc/subuid` and `/etc/subgid` for `user`.
+
+    `satisfied`: True when both files already grant `user` >= 65536 subordinate IDs.
+    `ambiguous_reason`: Non-empty when an existing partial/small mapping is present;
+      Yu'lon never overwrites or shifts an existing mapping because rootless storage
+      layers depend on the original subordinate range.
+    `command`: The `usermod` argv to allocate a fresh non-overlapping range when
+      neither file has an entry for `user` yet.
+    """
+
+    satisfied: bool
+    command: list[str] | None = None
+    ambiguous_reason: str = ""
+
+
+def _parse_subid_file(path: Path) -> tuple[list[tuple[str, int, int]], bool]:
+    """Return `(rows, readable)` for `/etc/subuid` or `/etc/subgid` (missing is empty+readable)."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return [], True
+    except OSError as exc:
+        logger.info(f"could not read {path}: {exc}")
+        return [], False
+    rows: list[tuple[str, int, int]] = []
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split(":")
+        if len(parts) != 3 or not parts[1].isdigit() or not parts[2].isdigit():
+            continue
+        rows.append((parts[0].strip(), int(parts[1]), int(parts[2])))
+    return rows, True
+
+
+def subid_allocation(
+    user: str,
+    *,
+    uid: int | None = None,
+    subuid_path: Path = Path("/etc/subuid"),
+    subgid_path: Path = Path("/etc/subgid"),
+) -> SubidAllocation:
+    """Inspect `/etc/subuid` and `/etc/subgid` for `user` without mutating existing ranges."""
+    identities = {user}
+    if uid is not None:
+        identities.add(str(uid))
+    subuids, uid_ok = _parse_subid_file(subuid_path)
+    subgids, gid_ok = _parse_subid_file(subgid_path)
+    if not uid_ok or not gid_ok:
+        return SubidAllocation(
+            satisfied=False,
+            ambiguous_reason=(
+                "Yu'lon could not read /etc/subuid or /etc/subgid to check subordinate IDs, "
+                "so it left them untouched."
+            ),
+        )
+    user_uids = [(start, count) for who, start, count in subuids if who in identities]
+    user_gids = [(start, count) for who, start, count in subgids if who in identities]
+    has_uid = any(count >= MIN_SUBID_COUNT for _, count in user_uids)
+    has_gid = any(count >= MIN_SUBID_COUNT for _, count in user_gids)
+    if has_uid and has_gid:
+        return SubidAllocation(satisfied=True)
+    if user_uids or user_gids:
+        return SubidAllocation(
+            satisfied=False,
+            ambiguous_reason=(
+                f"Account '{user}' has a partial or undersized subordinate UID/GID mapping in "
+                "/etc/subuid or /etc/subgid (Docker Rootless needs at least 65,536 IDs). "
+                "Yu'lon left the existing mapping untouched so no container files lose their "
+                "ownership."
+            ),
+        )
+    highest_end = SUBID_DEFAULT_START
+    for _who, start, count in (*subuids, *subgids):
+        end = start + count
+        if end > highest_end:
+            # Align up to a 65536 boundary above every existing allocation.
+            rem = end % MIN_SUBID_COUNT
+            highest_end = end if rem == 0 else end + (MIN_SUBID_COUNT - rem)
+    span = f"{highest_end}-{highest_end + MIN_SUBID_COUNT - 1}"
+    return SubidAllocation(
+        satisfied=False,
+        command=["usermod", "--add-subuids", span, "--add-subgids", span, user],
+    )
+
+
+_APPARMOR_USERNS_SYSCTL = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+_APPARMOR_ROOTLESSKIT_PROFILES = (
+    Path("/etc/apparmor.d/usr.bin.rootlesskit"),
+    Path("/etc/apparmor.d/rootlesskit"),
+)
+
+
+def apparmor_restricts_rootlesskit(
+    *,
+    sysctl_path: Path = _APPARMOR_USERNS_SYSCTL,
+    profiles: Sequence[Path] = _APPARMOR_ROOTLESSKIT_PROFILES,
+) -> bool:
+    """True on Ubuntu 24.04+ when AppArmor blocks userns and rootlesskit lacks a profile."""
+    try:
+        if not sysctl_path.is_file() or sysctl_path.read_text(encoding="utf-8").strip() != "1":
+            return False
+    except OSError:
+        return False
+    return not any(profile.is_file() for profile in profiles)
+
+
+DOCKER_ROOTLESS_INSTALL_QUESTION = (
+    "Docker Rootless is not installed on this computer, and your servers run on it.\n"
+    "\n"
+    "Yu'lon can install Docker Rootless now. Package installation runs once as root "
+    "(administrator) to install {packages}, and the Docker daemon itself then runs under your "
+    "own user account without root-equivalent docker-group access:\n"
+    "\n"
+    "{commands}\n"
+    "\n"
+    "Install Docker Rootless now? (y/n): "
+)
+
+_ROOTLESS_UNIT_TEMPLATE = """[Unit]
+Description=Docker Application Container Engine (Rootless)
+Documentation=https://docs.docker.com/go/rootless/
+
+[Service]
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart={daemon_script}
+ExecReload=/bin/kill -s HUP $MAINPID
+TimeoutSec=0
+RestartSec=2
+Restart=always
+StartLimitBurst=3
+StartLimitInterval=60s
+LimitNOFILE=infinity
+LimitNPROC=infinity
+LimitCORE=infinity
+TasksMax=infinity
+Delegate=yes
+Type=notify
+NotifyAccess=all
+KillMode=mixed
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def write_rootless_user_unit(
+    unit_path: Path,
+    *,
+    daemon_script: str = "/usr/bin/dockerd-rootless.sh",
+) -> None:
+    """Write the per-user systemd `docker.service` unit for distros without the setup script.
+
+    Arch Linux and SteamOS ship `/usr/bin/dockerd-rootless.sh` in `extra/docker`
+    without `dockerd-rootless-setuptool.sh`. Written only when `unit_path` is
+    neither an existing file nor a symlink so user overrides are preserved and
+    dangling symlinks are never followed.
+    """
+    if unit_path.exists() or unit_path.is_symlink():
+        return
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
+    quoted_script = shlex.quote(daemon_script)
+    unit_path.write_text(
+        _ROOTLESS_UNIT_TEMPLATE.format(daemon_script=quoted_script),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
 DockerOnBoard = Literal["service", "snap", "rootless", "desktop", "other", "none"]
 """Which Docker, if any, is already on this Linux machine (T700).
 
@@ -3181,16 +3561,84 @@ def _docker_desktop_installed(find: Callable[[str], str | None]) -> bool:
     return bool(find("docker-desktop")) or any(p.exists() for p in _docker_desktop_paths())
 
 
+def docker_service_installed() -> bool:
+    """Whether a system Docker Engine unit (`docker.service` or `docker.socket`) is on disk."""
+    return _docker_service_installed()
+
+
+def docker_snap_paths() -> tuple[Path, ...]:
+    """Paths left by the Snap package of Docker on Linux."""
+    return _docker_snap_paths()
+
+
+def docker_rootless_unit_paths() -> tuple[Path, ...]:
+    """Per-user and vendor systemd user unit paths for Docker Rootless."""
+    return _docker_rootless_paths()
+
+
+def docker_cli_context() -> str | None:
+    """Current context recorded in `~/.docker/config.json`, or None."""
+    return _docker_cli_context()
+
+
+def _user_rootless_unit_paths(home: Path | None = None) -> tuple[Path, ...]:
+    """Per-user systemd unit/enablement files written when Docker Rootless is configured."""
+    user_home = home if home is not None else Path.home()
+    return (
+        user_home / ".config" / "systemd" / "user" / "docker.service",
+        user_home / ".config" / "systemd" / "user" / "default.target.wants" / "docker.service",
+    )
+
+
+def _rootless_socket_without_system_socket() -> bool:
+    """True when a live user rootless socket exists and `/var/run/docker.sock` does not."""
+    from yulon import engine as engine_seam
+
+    return (
+        engine_seam.rootless_docker_socket().exists() and not Path("/var/run/docker.sock").exists()
+    )
+
+
+def user_rootless_configured(home: Path | None = None) -> bool:
+    """True when the user has explicitly configured/enabled Docker Rootless.
+
+    Checks user-level state (`~/.config/systemd/user/docker.service`,
+    `default.target.wants/docker.service`, `"rootless"` CLI context, or a live
+    user socket without a running system `/var/run/docker.sock`) — never the
+    vendor package file `/usr/lib/systemd/user/docker.service` alone, which
+    distro packages install even on rootful system-Docker setups.
+    """
+    paths = (
+        (
+            home / ".config" / "systemd" / "user" / "docker.service",
+            home / ".config" / "systemd" / "user" / "default.target.wants" / "docker.service",
+        )
+        if home is not None
+        else _user_rootless_unit_paths()
+    )
+    if any(p.exists() for p in paths):
+        return True
+    if _docker_cli_context() == "rootless":
+        return True
+    if home is None and _rootless_socket_without_system_socket():
+        return True
+    return False
+
+
 def linux_docker_on_board(which: Callable[[str], str | None] | None = None) -> DockerOnBoard:
     """What Docker is already installed here, whether or not it is running (T700).
 
     Docker Desktop beside a system engine: the CLI's current context says which one the
     user means, and `desktop-linux` means Desktop, so that is the one offered to start.
+    Per-user rootless configuration (`user_rootless_configured()`) is checked before
+    the vendor `_docker_service_installed()` file because distro packages install both.
     """
     find = which if which is not None else _which
     desktop = _docker_desktop_installed(find)
     if desktop and _docker_cli_context() == "desktop-linux":
         return "desktop"
+    if user_rootless_configured():
+        return "rootless"
     if _docker_service_installed():
         return "service"
     if any(p.exists() for p in _docker_snap_paths()):
@@ -3485,7 +3933,7 @@ def container_user_args(*, platform_id: Callable[[], PlatformId] = detect) -> li
     """
     from yulon import engine as engine_seam
 
-    if engine_seam.is_podman():
+    if engine_seam.is_rootless_engine():
         return []
     if platform_id() != "linux":
         return []
@@ -4360,7 +4808,7 @@ def ensure_docker(
     # is a `_DefaultRunner` so the `docker info` probes along the way can be
     # bounded without bounding the package install they share it with. An
     # injected `run` is the caller's business and is left alone, bound included.
-    do: RunCmd = run if run is not None else _DefaultRunner(_c_locale_env())
+    do: RunCmd = run if run is not None else _DefaultRunner(_c_locale_env(), follow_target=True)
     current = detect()
     if docker_ready(do):
         logger.info("ensure_docker(): daemon already reachable")
@@ -4369,12 +4817,53 @@ def ensure_docker(
 
     if current == "linux" and engine_seam.is_podman():
         return _ensure_podman(do, wait_seconds, cancel)
+    if current == "linux" and engine_seam.is_docker_rootless():
+        return _ensure_docker_rootless_linux(
+            do,
+            which,
+            dry_run,
+            _linux_user(user),
+            wait_seconds,
+            cancel,
+            ask,
+            run_input,
+            explicit_user=user is not None,
+        )
     if current == "linux":
         return _ensure_docker_linux(
             do, which, dry_run, _linux_user(user), wait_seconds, cancel, ask, run_input
         )
     if current == "windows":
         return _ensure_docker_windows(do, which, download, dry_run, wait_seconds, cancel)
+    if engine_seam.is_orbstack():
+        return _ensure_orbstack_macos(do, which, download, dry_run, wait_seconds, cancel)
+    if (
+        ask is not None
+        and _may_open_a_dialog(dry_run, cancel)
+        and engine_seam.configured_preference() == "auto"
+    ):
+        reply = ask(MACOS_RUNTIME_QUESTION)
+        if reply is None:
+            return ProvisionReport(
+                "macos",
+                manual_steps=("Container runtime selection was cancelled; nothing was installed.",),
+            )
+        normalized = reply.strip().lower()
+        if normalized in ("", "y", "yes"):
+            choose_orbstack = True
+        elif normalized in ("n", "no"):
+            choose_orbstack = False
+        else:
+            return ProvisionReport(
+                "macos",
+                manual_steps=("Container runtime selection was cancelled; nothing was installed.",),
+            )
+        chosen = "orbstack" if choose_orbstack else "docker-desktop"
+        engine_seam.set_runtime_preference(chosen, persist=False)
+        if docker_ready(do):
+            return ProvisionReport("macos", done=("docker already running",), docker_ready=True)
+        if choose_orbstack:
+            return _ensure_orbstack_macos(do, which, download, dry_run, wait_seconds, cancel)
     return _ensure_docker_macos(do, download, dry_run, wait_seconds, cancel)
 
 
@@ -4458,6 +4947,155 @@ def _ensure_podman(
         return ProvisionReport("linux", done=("podman socket started",), docker_ready=True)
     detail = (started.stdout.strip() + "\n" + started.stderr.strip()).strip()
     raise docker_seam.DockerRefusal(PODMAN_NOT_READY_SENTENCE, detail=detail)
+
+
+def _ensure_docker_rootless_linux(
+    do: RunCmd,
+    which: Callable[[str], str | None] | None,
+    dry_run: bool,
+    user: str,
+    wait_seconds: float,
+    cancel: threading.Event | None = None,
+    ask: runner.Prompter | None = None,
+    run_input: RunWithInput | None = None,
+    *,
+    explicit_user: bool = False,
+    home: Path | None = None,
+    subuid_path: Path = Path("/etc/subuid"),
+    subgid_path: Path = Path("/etc/subgid"),
+) -> ProvisionReport:
+    """Provision or start Docker Rootless on Linux without `docker`-group escalation.
+
+    Package installation (when `on_board == "none"`) runs once under consented
+    `sudo`; daemon registration and `systemctl --user` run strictly as the
+    unprivileged user so nothing is written into `/root` and no root-equivalent
+    group membership is granted.
+    """
+    from yulon import engine as engine_seam
+
+    find = which if which is not None else _which
+    user_home = home if home is not None else Path.home()
+    unit_file = user_home / ".config" / "systemd" / "user" / "docker.service"
+    on_board = linux_docker_on_board(find)
+    if unit_file.exists() or on_board == "rootless":
+        if not dry_run:
+            engine_seam.set_runtime_preference("docker-rootless", persist=False)
+        return _start_user_service(
+            do,
+            DOCKER_ROOTLESS_START_COMMAND,
+            "Docker Engine (rootless)",
+            dry_run,
+            wait_seconds,
+            cancel,
+            ask,
+        )
+    if on_board != "none":
+        setuptool = find("dockerd-rootless-setuptool.sh")
+        daemon_sh = find("dockerd-rootless.sh")
+        if not setuptool and not daemon_sh:
+            return ProvisionReport("linux", manual_steps=(DOCKER_OTHER_ENGINE_STEP,))
+        commands: list[list[str]] = []
+    else:
+        if is_image_based():
+            return ProvisionReport("linux", manual_steps=(DOCKER_IMAGE_BASED_STEP,))
+        pm = linux_package_manager(find)
+        if pm is None:
+            return ProvisionReport(
+                "linux",
+                manual_steps=(
+                    "No supported package manager (pacman/apt/dnf/zypper) found. Install Docker "
+                    "Engine (rootless) by hand: https://docs.docker.com/engine/security/rootless/",
+                ),
+            )
+        commands = docker_rootless_commands(pm, steamos=is_steamos())
+
+    geteuid = getattr(os, "geteuid", None)
+    uid = geteuid() if (not explicit_user and geteuid is not None and geteuid() != 0) else None
+    subids = subid_allocation(user, uid=uid, subuid_path=subuid_path, subgid_path=subgid_path)
+    if subids.ambiguous_reason:
+        return ProvisionReport("linux", manual_steps=(subids.ambiguous_reason,))
+    if not subids.satisfied and subids.command is not None:
+        commands = [*commands, subids.command]
+
+    if commands and not dry_run:
+        refusal = _root_consent(commands, DOCKER_ROOTLESS_INSTALL_QUESTION, ask, cancel)
+        if refusal is not None:
+            return refusal
+
+    session: SudoSession | None = None
+    if commands and ask is not None and _may_open_a_dialog(dry_run, cancel):
+        session = SudoSession(ask, run_input if run_input is not None else _run_with_input)
+
+    done, skipped = (
+        _run_steps(do, commands, sudo=True, dry_run=dry_run, session=session)
+        if commands
+        else ([], [])
+    )
+
+    if dry_run:
+        skipped.append("(dry run) systemctl --user enable --now docker.service")
+        return ProvisionReport("linux", tuple(done), tuple(skipped))
+
+    if skipped:
+        password = [s for s in skipped if "password" in s.lower() or _needs_password(s)]
+        failed = [s for s in skipped if s not in password]
+        manual: list[str] = []
+        if failed:
+            manual.append(docker_setup_remedy(failed, steamos=is_steamos()))
+            manual.append("Some steps did not run: " + "; ".join(failed))
+        if password:
+            unrun = "; ".join(_step_command(s) for s in password)
+            lead = "Some steps needed a password"
+            if session is not None and session.outcome == "refused":
+                lead = "Some steps needed a password and sudo refused the one given"
+            manual.insert(0, f"{lead}; run them in a terminal with sudo: {unrun}")
+        return ProvisionReport("linux", tuple(done), tuple(skipped), tuple(manual))
+
+    engine_seam.set_runtime_preference("docker-rootless", persist=False)
+
+    setuptool = find("dockerd-rootless-setuptool.sh")
+    user_steps: list[list[str]]
+    if setuptool is not None and not unit_file.exists():
+        user_steps = [
+            [setuptool, "install", "--skip-iptables"],
+            ["systemctl", "--user", "enable", "--now", "docker.service"],
+        ]
+    else:
+        daemon_script = find("dockerd-rootless.sh") or "/usr/bin/dockerd-rootless.sh"
+        try:
+            write_rootless_user_unit(unit_file, daemon_script=daemon_script)
+        except OSError as exc:
+            skipped.append(f"write {unit_file}: {exc}")
+            return ProvisionReport(
+                "linux",
+                tuple(done),
+                tuple(skipped),
+                (f"Yu'lon could not write the user service file {unit_file}: {exc}",),
+            )
+        user_steps = [
+            ["systemctl", "--user", "daemon-reload"],
+            ["systemctl", "--user", "enable", "--now", "docker.service"],
+        ]
+
+    u_done, u_skipped = _run_steps(do, user_steps, sudo=False, dry_run=False)
+    done.extend(u_done)
+    skipped.extend(u_skipped)
+    ready = _wait_docker_ready(do, min(wait_seconds, 30.0), 2.0, cancel)
+    manual_out: list[str] = []
+    if not ready:
+        if apparmor_restricts_rootlesskit():
+            manual_out.append(
+                "Ubuntu's AppArmor user-namespace restriction blocked rootlesskit from starting "
+                "Docker Rootless. Allow /usr/bin/rootlesskit in AppArmor (or switch to Docker "
+                "Engine in Yu'lon's Settings), then press Install again."
+            )
+        else:
+            manual_out.append(
+                "Docker Rootless was set up, but its per-user service is not answering yet. "
+                "Log out and back in once so your user session picks up the new subuid mapping "
+                "and user service, or start Docker Rootless in Yu'lon's Settings."
+            )
+    return ProvisionReport("linux", tuple(done), tuple(skipped), tuple(manual_out), False, ready)
 
 
 def _ensure_docker_linux(
@@ -5284,7 +5922,7 @@ def _repair_docker_after_steamos_update(
     cancel: threading.Event | None,
 ) -> ProvisionReport:
     """`repair_docker_after_steamos_update()`'s body, run while it holds the lock."""
-    do: RunCmd = run if run is not None else _DefaultRunner(_c_locale_env())
+    do: RunCmd = run if run is not None else _DefaultRunner(_c_locale_env(), follow_target=True)
     find = which if which is not None else _which
     who = _linux_user(user)
     refusal = _steamos_repair_refusal(find)
@@ -5473,6 +6111,11 @@ _START_MENU_DIRS = (
 )
 
 
+def docker_desktop_known_paths() -> list[Path]:
+    """Known Windows `Docker Desktop.exe` install paths, best first."""
+    return _docker_desktop_known_paths()
+
+
 def _docker_desktop_known_paths() -> list[Path]:
     """Every place a known install layout could have put the exe, best first."""
     paths: list[Path] = []
@@ -5622,6 +6265,104 @@ _NO_DOCKER_DESKTOP_ON_LINUX = (
     'There is no Docker Desktop to open on Linux: run "sudo systemctl start docker" in a '
     "terminal, then press Try again."
 )
+
+
+_MANUAL_START_ORBSTACK_MAC = (
+    "Yu'lon could not open OrbStack on this Mac. Open OrbStack from Applications and wait "
+    "until Docker is running — then try again. If it is not in Applications, get it from "
+    "https://orbstack.dev/download"
+)
+_MANUAL_START_ROOTLESS_LINUX = (
+    "Yu'lon could not start Docker Rootless automatically. Open Yu'lon's Settings (or log out "
+    "and back in once so your user session is active), then press Try again."
+)
+
+
+def find_orbstack(home: Path | None = None) -> Path | None:
+    """Where `OrbStack.app` is installed on macOS, or None."""
+    from yulon import engine as engine_seam
+
+    for candidate in engine_seam.orbstack_app_paths(home):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def find_orbctl(
+    which: Callable[[str], str | None] | None = None,
+    *,
+    home: Path | None = None,
+) -> str | None:
+    """Path to `orbctl` on macOS (PATH or inside `OrbStack.app/Contents/MacOS/xbin`), or None."""
+    find = which if which is not None else _which
+    on_path = find("orbctl")
+    if on_path is not None:
+        return on_path
+    from yulon import engine as engine_seam
+
+    xbin = engine_seam.orbstack_xbin(home)
+    if xbin is not None and (xbin / "orbctl").is_file():
+        return str(xbin / "orbctl")
+    for prefix in (Path("/opt/homebrew/bin/orbctl"), Path("/usr/local/bin/orbctl")):
+        if prefix.is_file():
+            return str(prefix)
+    return None
+
+
+def open_orbstack(run: RunCmd | None = None) -> str | None:
+    """Start OrbStack on macOS (`orbctl start` or `open -a OrbStack`); None on success."""
+    if detect() != "macos":
+        return _NO_DOCKER_DESKTOP_ON_LINUX
+    do: RunCmd = run if run is not None else _DefaultRunner().bounded(_OPEN_DOCKER_DESKTOP_SECONDS)
+    orbctl = find_orbctl()
+    if orbctl is not None:
+        try:
+            proc = do([orbctl, "start"])
+            if proc.returncode == 0:
+                return None
+        except OSError as exc:
+            logger.debug(f"orbctl start could not run: {exc}")
+    app = find_orbstack()
+    target = str(app) if app is not None else "OrbStack"
+    try:
+        proc = do(["open", "-a", target])
+    except OSError as exc:
+        logger.warning(f"could not open OrbStack: {exc}")
+        return _MANUAL_START_ORBSTACK_MAC
+    if proc.returncode != 0:
+        logger.warning(f"open -a {target} exited {proc.returncode}: {proc.stderr.strip()}")
+        return _MANUAL_START_ORBSTACK_MAC
+    return None
+
+
+def start_rootless_docker(run: RunCmd | None = None) -> str | None:
+    """Start the per-user Docker Rootless systemd service on Linux; None once started."""
+    if detect() != "linux":
+        return None
+    do: RunCmd = run if run is not None else _DefaultRunner().bounded(_OPEN_DOCKER_DESKTOP_SECONDS)
+    try:
+        proc = do(list(DOCKER_ROOTLESS_START_COMMAND))
+    except OSError as exc:
+        logger.warning(f"could not start Docker Rootless: {exc}")
+        return _MANUAL_START_ROOTLESS_LINUX
+    if proc.returncode != 0:
+        logger.warning(
+            f"systemctl --user start docker exited {proc.returncode}: {proc.stderr.strip()}"
+        )
+        return _MANUAL_START_ROOTLESS_LINUX
+    return None
+
+
+def open_container_runtime(run: RunCmd | None = None) -> str | None:
+    """Start or open whichever local container runtime Yu'lon is currently targeting."""
+    from yulon import engine as engine_seam
+
+    active = engine_seam.resolve()
+    if detect() == "macos" and active == "orbstack":
+        return open_orbstack(run)
+    if detect() == "linux" and active == "docker-rootless":
+        return start_rootless_docker(run)
+    return open_docker_desktop(run)
 
 
 def open_docker_desktop(run: RunCmd | None = None) -> str | None:
@@ -5854,6 +6595,105 @@ def _ensure_docker_macos(
     return ProvisionReport("macos", tuple(done), tuple(skipped), manual, False, ready)
 
 
+def _orbstack_download_manual_steps(exc: OSError) -> tuple[str, ...]:
+    """What to tell the user after a failed OrbStack download."""
+    if _is_verification_failure(exc):
+        return (_MANUAL_ROOT_CERTS, _MANUAL_ORBSTACK)
+    return (_MANUAL_ORBSTACK,)
+
+
+def _ensure_orbstack_macos(
+    do: RunCmd,
+    which: Callable[[str], str | None] | None,
+    download: Downloader,
+    dry_run: bool,
+    wait_seconds: float,
+    cancel: threading.Event | None = None,
+) -> ProvisionReport:
+    """Ensure OrbStack is installed and answering on macOS (no sudo, verified HTTPS)."""
+    import platform as _py_platform
+
+    arch = "arm64" if _py_platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
+    url = ORBSTACK_MAC_URLS[arch]
+    dmg = config_dir() / "downloads" / "OrbStack.dmg"
+    mount = Path("/Volumes/YulonOrbStack")
+    mounted_app = mount / "OrbStack.app"
+    done: list[str] = []
+    skipped: list[str] = []
+    existing_app = find_orbstack()
+    if existing_app is not None:
+        done.append(f"OrbStack.app already at {existing_app}")
+        orbctl = find_orbctl(which)
+        start_cmd = [orbctl, "start"] if orbctl is not None else ["open", "-a", str(existing_app)]
+        d, s = _run_steps(do, [start_cmd], sudo=False, dry_run=dry_run)
+        done += d
+        skipped += s
+    elif dry_run:
+        skipped.append(f"(dry run) download {url}")
+        d, s = _run_steps(
+            do,
+            [
+                ["hdiutil", "attach", str(dmg), "-nobrowse", "-mountpoint", str(mount)],
+                ["cp", "-R", str(mounted_app), "/Applications/"],
+                ["hdiutil", "detach", str(mount)],
+                ["open", "-a", "OrbStack"],
+            ],
+            sudo=False,
+            dry_run=True,
+        )
+        done += d
+        skipped += s
+        return ProvisionReport("macos", tuple(done), tuple(skipped))
+    else:
+        try:
+            download(url, dmg)
+            done.append(f"downloaded OrbStack → {dmg}")
+        except OSError as exc:
+            return ProvisionReport(
+                "macos",
+                tuple(done),
+                (f"download OrbStack: {exc}",),
+                _orbstack_download_manual_steps(exc),
+            )
+        copy_steps = [
+            ["hdiutil", "attach", str(dmg), "-nobrowse", "-mountpoint", str(mount)],
+            ["cp", "-R", str(mounted_app), "/Applications/"],
+            ["hdiutil", "detach", str(mount)],
+        ]
+        d_copy, s_copy = _run_steps(do, copy_steps, sudo=False, dry_run=False)
+        done += d_copy
+        skipped += s_copy
+        if s_copy:
+            return ProvisionReport(
+                "macos",
+                tuple(done),
+                tuple(skipped),
+                (
+                    "Yu'lon downloaded OrbStack, but could not copy OrbStack.app into "
+                    f"/Applications ({s_copy[0]}). Open {dmg} and drag OrbStack to Applications.",
+                ),
+            )
+        orbctl = find_orbctl(which)
+        start_cmd = [orbctl, "start"] if orbctl is not None else ["open", "-a", "OrbStack"]
+        d_start, s_start = _run_steps(do, [start_cmd], sudo=False, dry_run=False)
+        done += d_start
+        skipped += s_start
+    if skipped:
+        return ProvisionReport("macos", tuple(done), tuple(skipped), (_MANUAL_START_ORBSTACK_MAC,))
+    ready = (
+        False
+        if dry_run
+        else _wait_docker_ready(do, wait_seconds, _DOCKER_READY_POLL_SECONDS, cancel)
+    )
+    manual: tuple[str, ...] = ()
+    if not ready and not dry_run:
+        manual = (
+            "OrbStack is installed; open OrbStack once, finish its initial setup, wait until "
+            "Docker is running, then try again.",
+        )
+    return ProvisionReport("macos", tuple(done), tuple(skipped), manual, False, ready)
+
+
 # ------------------------------------------------- machine facts (roadmap 6.2)
 # What the native install engine's preflight needs to know about THIS machine,
 # and nothing about any game (style-guide §3). Every function here answers
@@ -5894,7 +6734,7 @@ def docker_info(run: RunCmd | None = None) -> dict[str, object] | None:
     at the caller as "unknown", which each caller already knows how to say,
     rather than as a preflight that never finishes.
     """
-    do = run if run is not None else _DefaultRunner()
+    do = run if run is not None else _DefaultRunner(follow_target=True)
     program = docker_program()
     if program is None:
         return None
@@ -6217,6 +7057,14 @@ def _containerd_image_store(info: dict[str, object]) -> bool:
     return False
 
 
+def _daemon_is_rootless(info: Mapping[str, object]) -> bool:
+    """Whether `docker info` says this daemon runs in rootless mode (`name=rootless`)."""
+    options = info.get("SecurityOptions")
+    if not isinstance(options, list):
+        return False
+    return any(isinstance(item, str) and "name=rootless" in item for item in options)
+
+
 def docker_containerd_root(run: RunCmd | None = None) -> Path | None:
     """The disk the containerd image store writes, or None when this daemon has none.
 
@@ -6231,15 +7079,19 @@ def docker_containerd_root(run: RunCmd | None = None) -> Path | None:
     root's free space. It never falls back to `DockerRootDir` with a *number*
     for containerd: a path that cannot be read is not a zero.
 
-    Under Podman (T887, developer switch only) this is None: Podman has no
-    containerd store, so T884's check must not fire.
+    Under rootless engines (`docker-rootless`, `podman`, or a daemon reporting
+    `name=rootless` in `SecurityOptions`) this is None: image layers live under
+    the user's own rootless data dir (`~/.local/share/docker`), never
+    `/var/lib/containerd`.
     """
     from yulon import engine as engine_seam
 
-    if engine_seam.is_podman():
+    if engine_seam.is_rootless_engine():
         return None
     info = docker_info(run)
     if info is None:
+        return None
+    if _daemon_is_rootless(info):
         return None
     operating_system = info.get("OperatingSystem")
     if (
@@ -6290,6 +7142,24 @@ def _linux_data_root(run: RunCmd | None) -> Path | None:
     return Path(root)
 
 
+_ORBSTACK_DATA_GROUP = ("Library", "Group Containers", "HUAQ24HBR6.dev.orbstack")
+"""Where OrbStack keeps its sparse container data on macOS host APFS storage."""
+
+
+def macos_orbstack_data_root(home: Path | None = None) -> Path:
+    """The macOS host path whose APFS volume backs OrbStack's container storage."""
+    user_home = home if home is not None else Path.home()
+    group_dir = user_home.joinpath(*_ORBSTACK_DATA_GROUP)
+    return group_dir if group_dir.exists() else user_home
+
+
+def macos_docker_desktop_data_root() -> Path:
+    """Docker Desktop's configured or default VM disk path on macOS."""
+    store = docker_desktop_settings_file()
+    configured = _settings_data_folder(store) if store is not None else None
+    return configured if configured is not None else _macos_default_data_root()
+
+
 def docker_desktop_data_root(run: RunCmd | None = None) -> Path | None:
     """The path whose free space decides whether the build fits. None = unknown.
 
@@ -6330,9 +7200,11 @@ def docker_desktop_data_root(run: RunCmd | None = None) -> Path | None:
     if here == "linux":
         return _linux_data_root(run)
     if here == "macos":
-        store = docker_desktop_settings_file()
-        configured = _settings_data_folder(store) if store is not None else None
-        return configured if configured is not None else _macos_default_data_root()
+        from yulon import engine as engine_seam
+
+        if engine_seam.is_orbstack():
+            return macos_orbstack_data_root()
+        return macos_docker_desktop_data_root()
     return _windows_data_root()
 
 

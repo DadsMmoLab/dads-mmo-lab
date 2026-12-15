@@ -418,7 +418,10 @@ def _docker(
         if run_cwd is not None and _cwd_is_missing(run_cwd):
             logger.warning(f"server folder gone: {run_cwd}")
             return _missing_cwd_result(command, run_cwd)
+        target_env = platform.docker_env(wsl_distro=wsl_distro)
         try:
+            if target_env is not None:
+                return runner.run(command, cwd=run_cwd, timeout=timeout, env=target_env)
             return runner.run(command, cwd=run_cwd, timeout=timeout)
         except OSError as exc:
             logger.warning(f"{prefix[0]} could not be started: {exc}")
@@ -6571,8 +6574,14 @@ def follow_logs(container: str, tail: int = 200, *, wsl_distro: str | None = Non
     # survive long enough to be asked about. Bounded for the same reason
     # `KEEP_OUTPUT_LINES` is - this can follow a log for days.
     recent: deque[str] = deque(maxlen=20)
+    target_env = platform.docker_env(wsl_distro=wsl_distro)
     try:
-        for line in runner.stream([*prefix, "logs", "-f", "--tail", str(tail), container]):
+        log_stream = (
+            runner.stream([*prefix, "logs", "-f", "--tail", str(tail), container], env=target_env)
+            if target_env is not None
+            else runner.stream([*prefix, "logs", "-f", "--tail", str(tail), container])
+        )
+        for line in log_stream:
             recent.append(line)
             # MARKED AS TOOL OUTPUT (T35), because that is exactly what it is:
             # the worldserver's own log, relayed. The Console tab is the same
@@ -7455,12 +7464,15 @@ def run_attached(
     live = sink
     ended_by_cancel = threading.Event()  # set when the watcher ended this run's CLI
     after_cancel = _AfterCancel(on_cancel)
+    effective_env = env if env is not None else platform.docker_env(wsl_distro=wsl_distro)
     try:
         # `closing`, not a bare `for`: leaving the loop early has to CLOSE the
         # generator for `stream()`'s finally to terminate the child, and
         # relying on the loop variable falling out of scope makes that depend
         # on refcounting rather than on the code saying so.
-        stream = runner.stream([*prefix, *argv], cwd=stream_cwd, merge_stderr=merge_stderr, env=env)
+        stream = runner.stream(
+            [*prefix, *argv], cwd=stream_cwd, merge_stderr=merge_stderr, env=effective_env
+        )
         with (
             closing(stream) as lines,
             _ended_on_cancel(cancel, lines, ended_by_cancel, after_cancel),
@@ -7674,7 +7686,7 @@ def build_staged(
         env = (
             platform.wsl_env(extra, paths=("BUILDX_CONFIG",))
             if wsl_distro is not None
-            else {**os.environ, **extra}
+            else (platform.docker_env(extra) or {**os.environ, **extra})
         )
         env.pop("BUILDX_BUILDER", None)
         logger.info(
@@ -8138,8 +8150,14 @@ def compose_follow_logs(
     if prefix is None:
         raise DockerCliMissingError(platform.DOCKER_CLI_MISSING_HELP)
     argv = [*prefix, "compose", "logs", "-f", "--no-color", "--tail", str(tail), *services]
+    target_env = platform.docker_env(wsl_distro=wsl_distro)
     try:
-        for line in runner.stream(argv, cwd=server_dir):
+        log_stream = (
+            runner.stream(argv, cwd=server_dir, env=target_env)
+            if target_env is not None
+            else runner.stream(argv, cwd=server_dir)
+        )
+        for line in log_stream:
             yield from lines.relayed(line, stage="console")
     except OSError as exc:
         raise DockerCliMissingError(platform.DOCKER_CLI_MISSING_HELP) from exc
@@ -9846,13 +9864,14 @@ def _take_claim(
         "cat >/dev/null",
     ]
     logger.info(f"claiming the folder: `docker {' '.join(argv[len(prefix) :])}`")
+    claim_env = platform.docker_env(wsl_distro=wsl_distro)
     try:
         proc = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            env=runner.child_env(),
+            env=runner.child_env(claim_env),
             creationflags=runner.creationflags(),
         )
     except OSError as exc:
@@ -11395,7 +11414,11 @@ def exec_stdin(
     # function in the module that is handed a secret, and a log file is
     # something users attach to bug reports.
     logger.debug(f"exec_stdin(): {' '.join(command)}")
-    child = platform.wsl_env(dict(env)) if wsl_distro is not None else {**os.environ, **env}
+    child = (
+        platform.wsl_env(dict(env))
+        if wsl_distro is not None
+        else (platform.docker_env(dict(env)) or {**os.environ, **env})
+    )
     return _pumped(command, source, child_env=child, label=container)
 
 
@@ -11474,7 +11497,11 @@ def compose_run_stdin(
         *argv,
     ]
     logger.debug(f"compose_run_stdin(): {' '.join(command)} in {server_dir}")
-    child = platform.wsl_env() if wsl_distro is not None else dict(os.environ)
+    child = (
+        platform.wsl_env()
+        if wsl_distro is not None
+        else (platform.docker_env() or dict(os.environ))
+    )
     return _pumped(
         command,
         source,

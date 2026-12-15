@@ -318,7 +318,7 @@ def send_command(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             bufsize=0,
-            env=runner.child_env(),
+            env=runner.child_env(platform.docker_env(wsl_distro=wsl_distro)),
             creationflags=runner.creationflags(),
         )
     except OSError as exc:
@@ -504,7 +504,7 @@ def _send_inside_distro(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             bufsize=0,
-            env=runner.child_env(),
+            env=runner.child_env(platform.docker_env(wsl_distro=wsl_distro)),
             creationflags=runner.creationflags(),
         )
     except OSError as exc:

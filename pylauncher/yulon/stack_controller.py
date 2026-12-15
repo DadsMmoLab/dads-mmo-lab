@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from yulon import docker, platform
+from yulon import docker, forgetting, platform
 from yulon.catalog import composegen
 from yulon.catalog.catalog import SingleEntry
 from yulon.catalog.stack_install import missing_ready_lines, stack_of
@@ -73,13 +73,20 @@ class StackController:
             self.entry.id, self.server_dir, platform_id=self._seams.platform_id
         )
 
+    def _refuse_engine_mismatch(self) -> None:
+        sentence = forgetting.engine_sentence(self.server_dir)
+        if sentence is not None:
+            raise SingleServerError(sentence)
+
     def status(self) -> str:
         """`running` once every listener is up and printed its ready lines, else what Docker says.
 
         `stopped` is every listener absent or not running; `unknown` is a daemon that
-        would not answer about one of them, which is never read as stopped; anything
-        between (some up, some not yet listening, one in restart backoff) is `starting`.
+        would not answer about one of them (or an engine mismatch), which is never read as stopped;
+        anything between (some up, some not yet listening, one in restart backoff) is `starting`.
         """
+        if forgetting.engine_sentence(self.server_dir) is not None:
+            return UNKNOWN
         listeners = self.stack.listeners
         states = [self._seams.state_of(s.container) for s in listeners]
         if any(state.status == "" and not state.missing for state in states):
@@ -115,6 +122,7 @@ class StackController:
         `account` and `client_dir` are the process runtime's (`SingleServer`): a stack's
         client logs in through its loader, at its own prompt.
         """
+        self._refuse_engine_mismatch()
         ours = set(self.entry.containers())
         held = [
             name for name in self._seams.port_conflicts(self.entry.host_ports()) if name not in ours
@@ -137,6 +145,7 @@ class StackController:
         Never stops containers of our names that another install's project owns: two
         folders of one game share the names, and the running one may be the other's.
         """
+        self._refuse_engine_mismatch()
         if self.status() == STOPPED:
             return False
         if not self.is_ours():
@@ -156,6 +165,7 @@ class StackController:
 
         `cancel` is not read (`follows_with_cancel` is False): the panel ends the child.
         """
+        self._refuse_engine_mismatch()
         return self._seams.follow(self.server_dir, [s.service for s in self.stack.listeners])
 
     def session_account(self) -> str | None:

@@ -431,8 +431,13 @@ def read_engine_in_binary(
         f'|| true)"'
     )
     argv = [*prefix, "exec", container, "sh", "-c", script]
+    target_env = platform.docker_env(wsl_distro=wsl_distro)
     try:
-        proc = run(argv, timeout=60.0)
+        proc = (
+            run(argv, timeout=60.0, env=target_env)
+            if target_env is not None
+            else run(argv, timeout=60.0)
+        )
     except OSError as exc:
         logger.warning(f"could not read {binary} in {container}: {exc}")
         return BinaryRead(None, _unreadable("docker could not be started"))

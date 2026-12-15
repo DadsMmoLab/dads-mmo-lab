@@ -622,7 +622,7 @@ def container_user(platform_id: Callable[[], str] = platform.detect) -> str:
         return 'user: "0:0"'
     from yulon import engine as engine_seam
 
-    if engine_seam.is_podman():
+    if engine_seam.is_rootless_engine():
         return 'user: "0:0"'
     return "# user: left to the image (acore) - see composegen.container_user()"
 
@@ -934,7 +934,7 @@ def _leftover(text: str, tokens: Mapping[str, str]) -> str:
         match = _TOKEN.match(text, index)
         if match is None:
             return (
-                f"near {text[index:index + 40]!r} in the template, which is not a closed "
+                f"near {text[index : index + 40]!r} in the template, which is not a closed "
                 "{{TOKEN}}"
             )
         return "{{" + match.group(1) + "}}"

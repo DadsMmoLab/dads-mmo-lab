@@ -1532,7 +1532,11 @@ def _run_git(argv: list[str], cwd: Path | None = None) -> subprocess.CompletedPr
 
 
 def _streamed_git(
-    argv: list[str], *, stage: str, cwd: Path | None = None
+    argv: list[str],
+    *,
+    stage: str,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> Generator[str, None, None]:
     """One long git command, yielding its output as log-panel lines; `GitError` if it fails.
 
@@ -1549,8 +1553,9 @@ def _streamed_git(
     why a clone failed is the last thing git wrote.
     """
     tail: deque[str] = deque(maxlen=_KEEP_FRAGMENTS)
+    stream_env = env if env is not None else _no_prompt_env()
     try:
-        with closing(runner.stream_progress(argv, cwd=cwd, env=_no_prompt_env())) as fragments:
+        with closing(runner.stream_progress(argv, cwd=cwd, env=stream_env)) as fragments:
             for fragment in fragments:
                 tail.append(fragment)
                 yield progress_line(fragment, stage)
@@ -2752,6 +2757,11 @@ class ContainerGit:
         ask = self.filesystem_type
         return (ask if ask is not None else platform.filesystem_type)(path)
 
+    def _docker_git_env(self) -> dict[str, str]:
+        """`_no_prompt_env()` routed through the active container target (or `wsl_env`)."""
+        base = _no_prompt_env()
+        return platform.docker_env(base, wsl_distro=self.wsl_distro) or base
+
     def remote_url(self, dest: Path) -> str | None:
         """`git remote get-url origin` in the checkout at `dest`; see `RunnerGit.remote_url()`.
 
@@ -2962,7 +2972,7 @@ class ContainerGit:
                 with tempfile.TemporaryFile() as stdin:
                     stdin.write("".join(f"{sha}\n" for sha in ids).encode("ascii"))
                     stdin.seek(0)
-                    proc = runner.run_bytes(argv, env=_no_prompt_env(), stdin=stdin)
+                    proc = runner.run_bytes(argv, env=self._docker_git_env(), stdin=stdin)
             except (GitError, OSError):
                 return None
             return parse_commit_parents(proc.stdout) if proc.returncode == 0 else None
@@ -2997,7 +3007,7 @@ class ContainerGit:
             return None
         try:
             argv = self._argv(self._launcher(), dest, tree_bytes_args(rev, path), writes=False)
-            proc = runner.run_bytes(argv, env=_no_prompt_env())
+            proc = runner.run_bytes(argv, env=self._docker_git_env())
             if proc.returncode == 0:
                 return parse_tree_bytes(proc.stdout)
             tree = self._capture(
@@ -3434,7 +3444,7 @@ class ContainerGit:
         # manifest allow-list and carry no credentials.
         logger.info(f"containerized git: `{_logged(argv[1:])}` into {dest}")
         try:
-            proc = runner.run(argv, env=_no_prompt_env(), stdin=subprocess.DEVNULL)
+            proc = runner.run(argv, env=self._docker_git_env(), stdin=subprocess.DEVNULL)
         except OSError as exc:
             # Logged with the real errno first, the way `docker._docker()` does, so a
             # docker.exe blocked by an ACL or by AV leaves evidence instead of being
@@ -3706,7 +3716,11 @@ class ContainerGit:
                 )
             raise GitError(f"docker create exited {made.returncode}: {said}")
         try:
-            with closing(_streamed_git([*launcher, "start", "-a", name], stage=stage)) as lines:
+            with closing(
+                _streamed_git(
+                    [*launcher, "start", "-a", name], stage=stage, env=self._docker_git_env()
+                )
+            ) as lines:
                 for line in lines:
                     if runner.stops_sent_to(ident) != stops:
                         # A Stop sent after the check above but before `start -a`

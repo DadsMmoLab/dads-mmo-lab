@@ -579,7 +579,7 @@ def build_window() -> object:
         QWidget,
     )
 
-    from yulon import __version__, forgetting, gaming_mode, play_client, ui_settings
+    from yulon import __version__, engine, forgetting, gaming_mode, play_client, ui_settings
     from yulon.catalog import native
     from yulon.catalog.catalog import load_catalog
     from yulon.install_wiring import installer_for_app, single_installer_for_app
@@ -606,7 +606,7 @@ def build_window() -> object:
     from yulon.stack_controller import StackController
     from yulon.state import KnownInstall, load_state
     from yulon.ui.answers import said_yes
-    from yulon.ui.catalog_view import CatalogView
+    from yulon.ui.catalog_view import CatalogView, prompt_macos_install_runtime
     from yulon.ui.controller_view import ControllerServices, ControllerView
     from yulon.ui.friend_launcher import FriendLauncher
     from yulon.ui.icons import get_app_icon, get_tab_icon
@@ -804,6 +804,9 @@ def build_window() -> object:
         ready_check=native.early_refusal,
         # The single-container servers' tiles (DDON), and the engine their Install drives.
         single_installer_factory=single_installer_for_app,
+        ask_macos_runtime=prompt_macos_install_runtime,
+        select_linux_runtime=engine.select_default_linux_install_runtime,
+        busy_check=lambda: close_refusal(window, strict=True),
     )
     catalog_view.stage_changed.connect(lambda _stage: navigator.invalidate())
     tabs, update_bar, _splitter = build_catalog_tab(window, catalog_view, log_panel)
@@ -843,6 +846,7 @@ def build_window() -> object:
     settings_view = SettingsView(
         ui_settings.load_ui_settings().theme,
         on_theme_changed=_apply_window_theme,
+        auto_refresh_runtime=not in_smoke_test(),
         parent=window,
     )
     settings_view.hide()
@@ -1203,8 +1207,7 @@ def build_window() -> object:
                 save_state(state)
             except OSError as exc:
                 logger.warning(
-                    f"could not remember the trusted certificate for {game} at {server_dir}: "
-                    f"{exc}"
+                    f"could not remember the trusted certificate for {game} at {server_dir}: {exc}"
                 )
 
         return forever_play.TrustRecord(
@@ -1981,6 +1984,8 @@ def build_window() -> object:
         view.action_failed.connect(
             lambda message, name=entry.name: logger.warning(f"{name}: {message}")
         )
+        view.docker_banner.set_runtime_settings_enabled(True)
+        view.docker_banner.settings_requested.connect(top_menu.show_settings)
         controllers[key] = view
         controller_views.append(view)
         panels.extend(view.log_panels())
@@ -2217,8 +2222,8 @@ def build_window() -> object:
             self.make_progress: Callable[[str], Any] = lambda version: UpdateProgressDialog(
                 version, parent=window
             )
-            self.await_helper: Callable[[Path, str], bool] = lambda stamp, nonce: (
-                wait_for_helper(stamp, holds=nonce)
+            self.await_helper: Callable[[Path, str], bool] = lambda stamp, nonce: wait_for_helper(
+                stamp, holds=nonce
             )
             self._progress: Any = None
             self._installing = False
@@ -2722,6 +2727,88 @@ def build_window() -> object:
         top_menu.show_settings()
         _bring_to_front(window)
 
+    def _prepare_engine_stop_on_gui_thread() -> Callable[[], str | None] | None:
+        """Check T711 restore guards on the GUI thread and snapshot plain controllers."""
+        if close_refusal(window, strict=True) is not None:
+            return None
+        wotlk_targets: list[tuple[str, Any]] = []
+        for view in list(controllers.values()):
+            ctrl = view.services.controller
+            if ctrl.wsl_distro is not None:
+                continue
+            if not view.agrees_to_stop():
+                return None
+            wotlk_targets.append((view.entry.name, ctrl))
+        single_targets: list[tuple[str, Any]] = []
+        for sview in list(single_views.values()):
+            if isinstance(sview.controller, ProcessController):
+                continue
+            single_targets.append((sview.entry.name, sview.controller))
+
+        def _stop_snapshotted_servers() -> str | None:
+            from yulon.ui.controller_view import EngineMismatch
+
+            for name, ctrl in wotlk_targets:
+                if forgetting.engine_sentence(ctrl.server_dir) is not None:
+                    continue
+                try:
+                    st = ctrl.status()
+                    if st.any_running:
+                        ctrl.stop()
+                except EngineMismatch:
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    return f"{name} could not be saved and stopped first: {exc}"
+            for name, sctrl in single_targets:
+                if forgetting.engine_sentence(sctrl.server_dir) is not None:
+                    continue
+                try:
+                    sctrl.stop()
+                except Exception as exc:  # noqa: BLE001
+                    return f"{name} could not be stopped first: {exc}"
+            return None
+
+        return _stop_snapshotted_servers
+
+    def _rebuild_local_tabs_for_runtime(*, show_settings_after: bool) -> None:
+        """Rebuild local server tabs so engine guards reflect the newly chosen runtime."""
+        if close_refusal(window, strict=True) is not None:
+            return
+        local_keys = [
+            key
+            for key, live in list(controllers.items())
+            if live.services.controller.wsl_distro is None
+        ]
+        rebuilding: list[tuple[str, Path, Path | None, Path | None]] = []
+        for key in local_keys:
+            live = controllers.get(key)
+            if live is None or live.teardown_refusal() is not None:
+                continue
+            known = state.find(*key)
+            c_dir = known.client_dir if known is not None else None
+            p_dir = known.play_client_dir if known is not None else None
+            drop_controller(key)
+            rebuilding.append((key[0], key[1], c_dir, p_dir))
+        for game_id, s_dir, c_dir, p_dir in rebuilding:
+            add_controller(game_id, s_dir, c_dir, None, p_dir)
+        if not in_smoke_test():
+            for sview in list(single_views.values()):
+                if not isinstance(sview.controller, ProcessController):
+                    sview.poll()
+        if show_settings_after:
+            top_menu.show_settings()
+
+    settings_view.runtime_panel.bind_coordinators(
+        busy_reason=lambda: close_refusal(window, strict=True),
+        prepare_engine_stop=_prepare_engine_stop_on_gui_thread,
+    )
+    settings_view.runtime_switched.connect(
+        lambda _chosen: _rebuild_local_tabs_for_runtime(show_settings_after=True)
+    )
+    catalog_view.runtime_selected.connect(
+        lambda _chosen: _rebuild_local_tabs_for_runtime(show_settings_after=False)
+    )
+
     window.yulon_open_settings = _open_settings_panel
     top_menu.settings_button.clicked.disconnect()
     top_menu.settings_button.clicked.connect(lambda _checked=False: window.yulon_open_settings())
@@ -2931,7 +3018,7 @@ def _busy_reasons(window: object, *, strict: bool = False) -> list[str]:
         *getattr(window, "yulon_controllers", []),
         *getattr(window, "yulon_single_views", []),
     ]
-    for name in ("yulon_catalog_view", "yulon_logs_view"):
+    for name in ("yulon_catalog_view", "yulon_logs_view", "yulon_settings_view"):
         extra = getattr(window, name, None)
         if extra is not None:
             views.append(extra)
@@ -3310,6 +3397,9 @@ def _stop_background_threads(window: object) -> list[str]:
         *getattr(window, "yulon_single_views", []),
     ):
         view.shutdown()
+    settings_panel = getattr(window, "yulon_settings_view", None)
+    if settings_panel is not None and hasattr(settings_panel, "shutdown"):
+        settings_panel.shutdown()
     for panel in getattr(window, "yulon_log_panels", []):
         panel.stop()
         if not panel.wait(PANEL_JOIN_MS):

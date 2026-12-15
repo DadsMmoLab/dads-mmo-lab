@@ -5454,22 +5454,26 @@ def read_state(server_dir: Path, *, valid: Sequence[str]) -> InstallState | None
 
 
 def refuse_engine_mismatch(state: InstallState | None) -> None:
-    """Refuse a record made under the other container engine, before anything runs (T887).
+    """Refuse a record made under another container engine, before anything runs (T887).
 
     Compares the record's engine (absent reads as docker) with `engine.resolve()`.
-    Without the switch a docker/absent record never refuses: behaviour and files
-    written are exactly today's. The sentence lives in `forgetting` with the
-    other install refusals.
+    Unknown future engine tokens fail closed instead of collapsing to `"docker"`.
     """
     if state is None:
         return
     from yulon import engine as engine_seam
 
     was = state.engine or "docker"
+    if was not in engine_seam.KNOWN_ENGINES:
+        raise InstallerError(forgetting.engine_unrecognised_refusal(was))
     now = engine_seam.resolve()
     if was == now:
         return
-    raise InstallerError(forgetting.engine_mismatch_refusal(was.capitalize(), now.capitalize()))
+    raise InstallerError(
+        forgetting.engine_mismatch_refusal(
+            engine_seam.display_name(was), engine_seam.display_name(now)
+        )
+    )
 
 
 def _parse_state(server_dir: Path, *, valid: Sequence[str]) -> InstallState | None:
@@ -5525,7 +5529,7 @@ def _parse_state(server_dir: Path, *, valid: Sequence[str]) -> InstallState | No
         game_id=game_id,
         install_id=install_id,
         family=family if isinstance(family, str) else "",
-        engine=engine if isinstance(engine, str) and engine in ("docker", "podman") else "",
+        engine=engine.strip() if isinstance(engine, str) else "",
         completed=stages,
         last_error=error if isinstance(error, str) else "",
         error_run=run if isinstance(run, str) and isinstance(error, str) and error else "",
@@ -5645,10 +5649,11 @@ def write_state(server_dir: Path, state: InstallState) -> None:
         "last_error": state.last_error,
         "updated_unix": int(time.time()),
     }
-    if state.engine == "podman":
-        # T887: the only engine ever written. Docker is the absent default, so a
-        # record written without the switch is byte for byte what it was before T887.
-        payload["engine"] = "podman"
+    if state.engine and state.engine != "docker":
+        # Non-default engines (`docker-rootless`, `orbstack`, `podman`, or preserved
+        # unknown tokens) are written explicitly; `"docker"` stays the absent default
+        # so legacy records remain byte-identical.
+        payload["engine"] = state.engine
     if state.source_revs:
         # Only when there is one, so the file an ordinary install writes is byte
         # for byte what it was before T64: an empty mapping in every state file
@@ -12331,8 +12336,7 @@ class StagedInstaller:
                     )
                     continue
                 said = (
-                    f"{source.repo} follows its release branches; the newest is {name} "
-                    f"({sha[:7]})."
+                    f"{source.repo} follows its release branches; the newest is {name} ({sha[:7]})."
                     if source.follow == "release_branches"
                     else f"{source.repo} follows {core.repo}'s release; its {name} is {sha[:7]}."
                 )
@@ -12840,8 +12844,7 @@ class StagedInstaller:
         self._refuse_writes_into_a_running_world(
             server_build_presses.PUT_THE_FOLDERS_BACK,
             remedy=(
-                f"Press Stop on the Server tab, then press {put_back} again. "
-                "Nothing was put back."
+                f"Press Stop on the Server tab, then press {put_back} again. Nothing was put back."
             ),
         )
         off = sources_still_off(server_dir)
@@ -12852,8 +12855,7 @@ class StagedInstaller:
                 raise InstallerError(refusal)
             if cancel is not None and cancel.is_set():
                 yield (
-                    "Stopped before any folder moved. Nothing was changed; press "
-                    f"{put_back} again."
+                    f"Stopped before any folder moved. Nothing was changed; press {put_back} again."
                 )
                 return
             # Round 4: before the first folder moves, so a crash, a lost reservation or a failed
