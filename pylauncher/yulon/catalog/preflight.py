@@ -194,6 +194,8 @@ class Facts:
     a time. `None` here is no daemon, or a folder the rules already refused —
     never a probe that ran and came back empty-handed, which is `False`.
     """
+    runtime_engine: str = "docker"
+    """Which container engine is active (`docker`, `docker-rootless`, `orbstack`, `podman`)."""
 
 
 @dataclass(frozen=True)
@@ -411,10 +413,11 @@ def gather(
     ask_containerd = (
         containerd_root if containerd_root is not None else platform.docker_containerd_root
     )
-    # T887: Podman has no containerd image store; T884's check must not fire.
+    # Rootless engines (Podman, Docker Rootless) keep image layers in the user's
+    # own store, never `/var/lib/containerd`; T884's check must not fire.
     ctr_root = (
         ask_containerd()
-        if ready and here == "linux" and root is not None and not engine_seam.is_podman()
+        if ready and here == "linux" and root is not None and not engine_seam.is_rootless_engine()
         else None
     )
     ctr_free = free(ctr_root) if ctr_root is not None else None
@@ -555,6 +558,7 @@ def gather(
         server_fs_type=server_fs,
         client_checks=client_checks,
         client_bind=client_bind,
+        runtime_engine=engine_seam.resolve(),
     )
 
 
@@ -1141,6 +1145,13 @@ def _daemon_remedy(facts: Facts) -> str:
     install the user may not have.
     """
     flavour = _flavour(facts)
+    if facts.runtime_engine == "orbstack":
+        return "Open OrbStack, wait until Docker is running, then try again."
+    if facts.runtime_engine == "docker-rootless":
+        return (
+            "Docker Rootless is not answering yet. Start it in Yu'lon's Settings "
+            "(or restart your session), then try again."
+        )
     if flavour == "desktop":
         return "Open Docker Desktop, wait for the whale icon to stop animating, then try again."
     if flavour == "wsl":
@@ -1333,6 +1344,8 @@ def _memory_floor_remedy(facts: Facts) -> str:
     """
     killed = "Below this the compiler is killed part-way through, every time."
     flavour = _flavour(facts)
+    if facts.runtime_engine == "orbstack":
+        return f"Raise the memory limit in OrbStack's Settings → System and try again. {killed}"
     if flavour == "desktop":
         return (
             f"Raise the memory limit in Docker Desktop's Resources settings and try again. {killed}"

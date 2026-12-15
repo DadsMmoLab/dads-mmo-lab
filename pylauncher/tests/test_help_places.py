@@ -343,3 +343,55 @@ def test_the_server_tab_press_opens_this_games_places(
     assert _section_of(view, button) == "Help"
     button.click()
     assert asked == ["wow-tortoise"]
+
+
+def test_help_dialog_and_settings_join_discord_buttons_open_invite(
+    qapp: object, opened: list[QUrl], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both `HelpPlacesBox` and `SettingsView` / `TraySettingsDialog` open our Discord invite."""
+    from tests.test_tray import FakeTrayIcon, FakeWindow
+    from yulon import autostart
+    from yulon.ui.help_places import DISCORD_INVITE_URL, JOIN_DISCORD_BUTTON
+    from yulon.ui.tray import YulonTray
+    from yulon.ui.tray_settings import SettingsView, TraySettingsDialog
+
+    assert DISCORD_INVITE_URL == "https://discord.gg/kDCUFRyeCk"
+
+    box = _box(qapp)
+    try:
+        assert box.discord_button is not None
+        assert box.discord_button.text() == JOIN_DISCORD_BUTTON
+        assert box.discord_button.isVisibleTo(box)
+        assert not box.discord_button.icon().isNull()
+        box.discord_button.click()
+        process_events()
+        assert opened == [QUrl(DISCORD_INVITE_URL)]
+        assert box.isVisible()
+    finally:
+        box.close()
+
+    settings = SettingsView("arthas")
+    try:
+        assert settings.join_discord_button.text() == JOIN_DISCORD_BUTTON
+        assert not settings.join_discord_button.icon().isNull()
+        settings.join_discord_button.click()
+        process_events()
+        assert opened[-1] == QUrl(DISCORD_INVITE_URL)
+    finally:
+        settings.shutdown()
+
+    monkeypatch.setattr(autostart, "why_not", lambda *_a, **_k: None)
+    monkeypatch.setattr(autostart, "is_enabled", lambda *_a, **_k: False)
+    win = FakeWindow()
+    tray = YulonTray(win, icon_factory=FakeTrayIcon, available=lambda: True)
+    tray.install()
+    dialog = TraySettingsDialog(tray)
+    try:
+        assert dialog.join_discord_button.text() == JOIN_DISCORD_BUTTON
+        dialog.join_discord_button.click()
+        process_events()
+        assert opened[-1] == QUrl(DISCORD_INVITE_URL)
+    finally:
+        dialog.deleteLater()
+        tray.uninstall()
+        win.deleteLater()

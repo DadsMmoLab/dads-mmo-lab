@@ -29,21 +29,21 @@ Game servers run inside **Docker**, and Docker needs a Linux kernel. Yu'lon sets
 
 | You are on | What Yu'lon sets up | What that really is |
 |---|---|---|
-| Linux (Ubuntu, Fedora, Arch, and so on) | Docker Engine, through your system's package manager | Ordinary containers, no virtual machine |
-| Steam Deck (SteamOS) | Docker Engine; SteamOS is briefly unlocked and locked again | Ordinary containers |
+| Linux (Ubuntu, Fedora, Arch, and so on) | Docker Rootless (with system Docker Engine selectable in Settings for existing servers) | User-space rootless containers, no virtual machine and no root-equivalent `docker` group needed |
+| Steam Deck (SteamOS) | Docker Rootless; SteamOS is briefly unlocked and locked again | User-space rootless containers |
 | Windows 10 or 11 | WSL2, then Docker Desktop | A small Linux machine managed by Windows |
-| macOS | Docker Desktop | Docker Desktop runs the containers in its own Linux machine |
+| macOS | OrbStack (default, prompted at install) or Docker Desktop | Containers run inside OrbStack's or Docker Desktop's Linux VM |
 
 ## When does this happen?
 
-When you press **Install** and Docker is not answering, Yu'lon checks what is installed and sets up what is missing. On Windows and macOS it tells you this can mean downloading Docker Desktop and waiting for its engine, "up to a few minutes with no output", and that you can stop at any time.[^platform]
+When you press **Install** on macOS, Yu'lon asks whether to use **OrbStack (Recommended)** or **Docker Desktop**. When Docker is not answering yet, Yu'lon checks what is installed and sets up what is missing. On Windows and macOS it tells you this can mean downloading OrbStack or Docker Desktop and waiting for its engine, "up to a few minutes with no output", and that you can stop at any time.[^platform]
 
 ## What it will ask you for
 
 Yu'lon cannot do everything silently. It asks in plain words for:[^readme]
 
-- **Your computer's password**, when your system needs one to install software (sudo on Linux, the Windows administrator prompt, the Mac password). Yu'lon says the password goes to sudo and is never saved. Leaving it empty skips the steps that need it.[^platform]
-- **Permission to join the docker group** (Linux). The question warns that this is effectively full root access on the machine. If you say yes, you log out and back in once, then press **Install** again.[^platform]
+- **Your computer's password**, when your system needs one to install packages (sudo on Linux, the Windows administrator prompt). Yu'lon says the password goes to sudo and is never saved. Leaving it empty skips the steps that need it.[^platform]
+- **Permission to join the docker group** (Linux, only if you switch to the system **Docker Engine** instead of the default **Docker Rootless**). The question warns that `docker`-group membership is effectively full root access on the machine.[^platform]
 - **A restart on Windows.** After WSL2 is turned on, Windows must restart once. Yu'lon tells you, and you start the app again afterwards.[^platform]
 - **Router settings for internet play.** Yu'lon can detect and explain them, but it cannot log in to your router.[^readme]
 - **Your own game client.**

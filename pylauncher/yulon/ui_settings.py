@@ -31,6 +31,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from yulon import client_packs, platform
+from yulon.engine import VALID_CONTAINER_RUNTIMES, RuntimePreference
 from yulon.log import get_logger
 from yulon.ui.theme_spec import (
     _THEME_ID_RE,
@@ -39,16 +40,22 @@ from yulon.ui.theme_spec import (
     THEME_ALIASES,
 )
 
+DEFAULT_CONTAINER_RUNTIME: RuntimePreference = "auto"
+
 __all__ = [
     "ADDRESS_HISTORY",
+    "DEFAULT_CONTAINER_RUNTIME",
     "DEFAULT_THEME",
     "FriendServer",
     "LauncherPlace",
+    "RuntimePreference",
     "STALE_TMP_SECONDS",
     "THIS_COMPUTER",
     "UI_SETTINGS_FILE_NAME",
     "UiSettings",
+    "VALID_CONTAINER_RUNTIMES",
     "VALID_THEMES",
+    "clean_container_runtime",
     "clean_theme",
     "forget_friend_server",
     "forget_launcher",
@@ -57,6 +64,7 @@ __all__ = [
     "launcher_place",
     "load_ui_settings",
     "recent_addresses",
+    "remember_container_runtime",
     "remember_friend_server",
     "remember_launcher",
     "remember_leftover_notices",
@@ -103,6 +111,18 @@ def recent_addresses(addresses: Iterable[object]) -> list[str]:
         if len(kept) == ADDRESS_HISTORY:
             break
     return kept
+
+
+def clean_container_runtime(value: object) -> RuntimePreference:
+    """Normalize `value` to a known `RuntimePreference`, or `DEFAULT_CONTAINER_RUNTIME`."""
+    if not isinstance(value, str):
+        return DEFAULT_CONTAINER_RUNTIME
+    cleaned = value.strip().lower()
+    if cleaned == "rootless":
+        return "docker-rootless"
+    if cleaned in VALID_CONTAINER_RUNTIMES:
+        return cleaned
+    return DEFAULT_CONTAINER_RUNTIME
 
 
 def clean_theme(value: object, config_dir: Path | None = None) -> str:
@@ -191,6 +211,8 @@ class UiSettings(BaseModel):
     """T540: "never" once the player said not to show "Yu'lon stays in the tray" again."""
     theme: str = DEFAULT_THEME
     """The chosen UI theme (`yulon/ui/theme.py`); 'arthas' until changed in Settings."""
+    container_runtime: RuntimePreference = DEFAULT_CONTAINER_RUNTIME
+    """Preferred container runtime (`auto`, rootless/engine/desktop, `orbstack`, or `podman`)."""
 
     @field_validator("noticed_leftovers", mode="before")
     @classmethod
@@ -205,6 +227,11 @@ class UiSettings(BaseModel):
     @classmethod
     def _only_valid_theme(cls, value: object) -> str:
         return clean_theme(value)
+
+    @field_validator("container_runtime", mode="before")
+    @classmethod
+    def _only_valid_runtime(cls, value: object) -> RuntimePreference:
+        return clean_container_runtime(value)
 
 
 def launcher_key(game: str, server_dir: Path) -> str:
@@ -403,4 +430,13 @@ def remember_theme(theme: str, path: Path | None = None) -> bool:
     with _LOCK:
         settings = load_ui_settings(target)
         object.__setattr__(settings, "theme", clean_theme(theme, config_dir=target.parent))
+        return save_ui_settings(settings, target)
+
+
+def remember_container_runtime(runtime: str, path: Path | None = None) -> bool:
+    """Write the chosen container runtime onto what `ui.json` says now. False = not written."""
+    target = path if path is not None else ui_settings_path()
+    with _LOCK:
+        settings = load_ui_settings(target)
+        settings.container_runtime = clean_container_runtime(runtime)
         return save_ui_settings(settings, target)

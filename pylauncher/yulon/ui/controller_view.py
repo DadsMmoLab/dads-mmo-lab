@@ -315,34 +315,10 @@ class EngineMismatch(docker.DockerCommandError, SaidByYulon):
 def _engine_sentence(server_dir: Path, *, wsl_distro: str | None = None) -> str | None:
     """The engine-mismatch refusal for `server_dir`'s record, or None when it may run (T887).
 
-    The ONE guard where the controller's services are built for a server folder: both
-    `main.py` (state.json restores) and `server_cli.run()` (``--server``) build through
-    `ControllerServices.for_entry()`, and a remembered Docker record under the Podman
-    switch (or the reverse) would otherwise drive the wrong engine. Absent record reads
-    as docker and never refuses, so a folder with no record is unchanged.
-
-    Never refused for a server inside a WSL distro (T133): reading its folder to build
-    the tab would boot a stopped distro, and the switch never selects Podman there
-    (`engine.resolve()` is Docker on WSL), so a record there can never mismatch.
+    Delegates to `forgetting.engine_sentence()` so WoW, single-container, and stack
+    controllers enforce identical engine-mismatch rules.
     """
-    if wsl_distro is not None:
-        return None
-    # Unreadable or unparseable but present: without the switch nobody is on Podman, so
-    # nothing changes for a player; under it the engine cannot be told, so fail closed.
-    try:
-        record = native.read_state(server_dir, valid=())
-    except OSError:
-        record = None
-        unknown = True
-    else:
-        unknown = record is None and (server_dir / native.STATE_FILE).exists()
-    if record is None:
-        return forgetting.engine_unknown_refusal() if unknown and engine_seam.is_podman() else None
-    was = record.engine or "docker"
-    now = engine_seam.resolve()
-    if was == now:
-        return None
-    return forgetting.engine_mismatch_refusal(was.capitalize(), now.capitalize())
+    return forgetting.engine_sentence(server_dir, wsl_distro=wsl_distro)
 
 
 class _DockerSilent(NamedTuple):
@@ -14279,15 +14255,17 @@ class ControllerView(QWidget):
 
     @Slot()
     def open_docker_desktop(self) -> None:
-        """The banner's Open Docker Desktop, off the GUI thread (T194).
-
-        Finding it on Windows is a PowerShell probe; starting it returns at
-        once. The poll notices the engine coming up and takes the banner down.
-        """
+        """The banner's runtime Open/Start action, off the GUI thread (T194)."""
         self.docker_banner.open_button.setEnabled(False)
-        self.docker_banner.say("Opening Docker Desktop\u2026")
+        active = engine_seam.resolve()
+        if active == "orbstack":
+            self.docker_banner.say("Opening OrbStack\u2026")
+        elif active == "docker-rootless":
+            self.docker_banner.say("Starting Docker Rootless\u2026")
+        else:
+            self.docker_banner.say("Opening Docker Desktop\u2026")
         self._run(
-            lambda: platform.open_docker_desktop(),
+            lambda: platform.open_container_runtime(),
             self._docker_desktop_opened,
             self._docker_desktop_open_failed,
         )
@@ -14297,7 +14275,20 @@ class ControllerView(QWidget):
         self.docker_banner.open_button.setEnabled(True)
         if self.docker_banner.isHidden():
             return  # Docker answered while it was asked
-        self.docker_banner.say(result if isinstance(result, str) else DOCKER_DESKTOP_OPENING)
+        if isinstance(result, str):
+            self.docker_banner.say(result)
+            return
+        active = engine_seam.resolve()
+        if active == "orbstack":
+            self.docker_banner.say(
+                "OrbStack was asked to start; Yu'lon checks again every few seconds."
+            )
+        elif active == "docker-rootless":
+            self.docker_banner.say(
+                "Docker Rootless was asked to start; Yu'lon checks again every few seconds."
+            )
+        else:
+            self.docker_banner.say(DOCKER_DESKTOP_OPENING)
 
     @Slot(object)
     def _docker_desktop_open_failed(self, exc: object) -> None:

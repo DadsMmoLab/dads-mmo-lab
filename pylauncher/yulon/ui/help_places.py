@@ -22,7 +22,9 @@ from PySide6.QtWidgets import QGridLayout, QLabel, QMessageBox, QPushButton, QWi
 
 from yulon.catalog.catalog import CatalogEntry, HelpPlace
 from yulon.log import get_logger
+from yulon.ui.icons import dadcraft_icon
 from yulon.ui.message_box import FittedMessageBox, show_warning
+from yulon.ui.theme import get_theme, normalize_theme_name, resolve_widget_theme
 
 logger = get_logger(__name__)
 
@@ -36,11 +38,32 @@ HELP_INTRO = (
     "problem, and it opens in your web browser."
 )
 
+DISCORD_INVITE_URL = "https://discord.gg/kDCUFRyeCk"
+"""Dad's MMO Lab community Discord invite shown in the help dialog and Settings."""
+
+JOIN_DISCORD_BUTTON = "Join our Discord…"
+JOIN_DISCORD_PURPOSE = (
+    "Chat with Dad's MMO Lab for setup help, community questions, and server tips."
+)
+
 BROWSER_REFUSED_TITLE = "Could not open your browser"
 BROWSER_REFUSED = "Yu'lon could not open your web browser. The address is:\n\n{url}"
 
 HELP_PURPOSE = "help-place-purpose"
 """The object name of each place's line."""
+
+
+def open_external_url(
+    parent: QWidget | None, url: str, *, context: str = "Where to get help"
+) -> bool:
+    """Open `url` in the user's browser; show the address if the desktop refuses."""
+    opened = QDesktopServices.openUrl(QUrl(url))
+    logger.info(
+        f"{context}: opened {url}" if opened else f"{context}: the system would not open {url}"
+    )
+    if not opened:
+        show_warning(parent, BROWSER_REFUSED_TITLE, BROWSER_REFUSED.format(url=url))
+    return opened
 
 
 class HelpPlacesBox(FittedMessageBox):
@@ -55,6 +78,7 @@ class HelpPlacesBox(FittedMessageBox):
         self._places = tuple(places)
         self._links: list[QPushButton] = []
         self._purposes: list[QLabel] = []
+        self.discord_button: QPushButton | None = None
         self.setDefaultButton(QMessageBox.StandardButton.Close)
         self.setEscapeButton(QMessageBox.StandardButton.Close)
         self.setText(HELP_INTRO.format(name=name))
@@ -69,15 +93,33 @@ class HelpPlacesBox(FittedMessageBox):
         return [label.text() for label in self._purposes]
 
     def _rows_under_the_question(self) -> list[QWidget]:
-        places = getattr(self, "_places", ())
-        if not places:
+        if not hasattr(self, "_places"):
             return []
+        places = self._places
         self._links, self._purposes = [], []
         table = QWidget()
         grid = QGridLayout(table)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setColumnStretch(1, 1)
-        for row, place in enumerate(places):
+
+        spec = get_theme(normalize_theme_name(resolve_widget_theme(self)))
+        icon_color = spec.text_primary if spec.is_light else spec.text_gold
+
+        discord_btn = QPushButton(JOIN_DISCORD_BUTTON, table)
+        discord_btn.setObjectName("help-join-discord")
+        discord_btn.setIcon(dadcraft_icon("discord", icon_color, 14))
+        discord_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        discord_btn.setToolTip(DISCORD_INVITE_URL)
+        discord_btn.clicked.connect(lambda _=False: self._open(DISCORD_INVITE_URL))
+        discord_purpose = QLabel(JOIN_DISCORD_PURPOSE, table)
+        discord_purpose.setObjectName(HELP_PURPOSE)
+        discord_purpose.setTextFormat(Qt.TextFormat.PlainText)
+        discord_purpose.setWordWrap(True)
+        grid.addWidget(discord_btn, 0, 0, Qt.AlignmentFlag.AlignTop)
+        grid.addWidget(discord_purpose, 0, 1, Qt.AlignmentFlag.AlignVCenter)
+        self.discord_button = discord_btn
+
+        for idx, place in enumerate(places, start=1):
             button = QPushButton(place.label, table)
             button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             button.setToolTip(place.url)
@@ -86,22 +128,15 @@ class HelpPlacesBox(FittedMessageBox):
             purpose.setObjectName(HELP_PURPOSE)
             purpose.setTextFormat(Qt.TextFormat.PlainText)
             purpose.setWordWrap(True)
-            grid.addWidget(button, row, 0, Qt.AlignmentFlag.AlignTop)
-            grid.addWidget(purpose, row, 1, Qt.AlignmentFlag.AlignVCenter)
+            grid.addWidget(button, idx, 0, Qt.AlignmentFlag.AlignTop)
+            grid.addWidget(purpose, idx, 1, Qt.AlignmentFlag.AlignVCenter)
             self._links.append(button)
             self._purposes.append(purpose)
         return [table]
 
     def _open(self, url: str) -> None:
         """Open `url` in the browser; say the address when the system will not."""
-        opened = QDesktopServices.openUrl(QUrl(url))
-        logger.info(
-            f"Where to get help: opened {url}"
-            if opened
-            else f"Where to get help: the system would not open {url}"
-        )
-        if not opened:
-            show_warning(self, BROWSER_REFUSED_TITLE, BROWSER_REFUSED.format(url=url))
+        open_external_url(self, url)
 
 
 def show_help_places(parent: QWidget | None, entry: CatalogEntry) -> None:

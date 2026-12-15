@@ -61,10 +61,19 @@ Your servers keep running either way.[^settings]
 
 If your desktop has no system tray, Yu'lon says so: "This desktop has no system tray, so closing Yu'lon quits it, as it always has."[^settings]
 
+## Container runtime and instances
+
+Under **Container runtime and instances**, you can inspect and manage the container engine Yu'lon talks to:
+
+- **Preferred runtime:** choose between **OrbStack (Recommended)** and **Docker Desktop** on macOS, or **Docker Rootless (Recommended)**, **Docker Engine (System)**, and **Podman (Rootless)** on Linux. Switching is blocked while a server build, import, backup, or restore is running.
+- **Start runtime / Stop runtime / Restart runtime / Refresh:** inspect engine versions, CPU and memory limits, and free disk space, or safely start, stop, or restart the engine (saving and stopping running Yu'lon servers first).
+- **Free Docker space...** and **Remove leftover stopped containers:** view managed servers, on-disk unregistered Yu'lon folders, leftover stopped containers, and other containers, and reclaim build cache or old untagged Yu'lon builds even when no server tab is open.
+
 ## Other buttons
 
 - **Check for Yu'lon updates** - see [Updating Yu'lon](/getting-started/updating-yulon.md).
 - **Diagnostic logs...** - opens Yu'lon's logs and lets you save a support file when something goes wrong.[^settings]
+- **Join our Discord...** - opens the Dad's MMO Lab Discord invite in your web browser.[^settings]
 
 ## If something goes wrong
 

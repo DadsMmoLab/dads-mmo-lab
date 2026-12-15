@@ -702,6 +702,8 @@ class CatalogView(QWidget):
     """
     stage_changed = Signal(int)
     """Emitted when the Catalog switches between Stage 0 (boxart grid) and Stage 1 (servers)."""
+    runtime_selected = Signal(str)
+    """Emitted when an install flow selects or switches the active container runtime."""
 
     def __init__(
         self,
@@ -722,6 +724,9 @@ class CatalogView(QWidget):
         ask_yes: YesNo = ask_yes_no,
         ready_check: Callable[[CatalogEntry, Path], str | None] | None = None,
         single_installer_factory: SingleInstallerFactory | None = None,
+        ask_macos_runtime: Callable[[QWidget, str], str | None] | None = None,
+        select_linux_runtime: Callable[[], str] | None = None,
+        busy_check: Callable[[], str | None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -729,6 +734,9 @@ class CatalogView(QWidget):
         # folder is known, so a drive that cannot hold the install is said before the client
         # folder is asked for. None draws no early check (the full preflight still runs).
         self._ready_check = ready_check
+        self._ask_macos_runtime = ask_macos_runtime
+        self._select_linux_runtime = select_linux_runtime
+        self._busy_check = busy_check
         # The single-container servers' engine factory. Their tiles are drawn only when
         # one is given: a view built without it shows the WoW cores alone.
         self._make_single_installer = single_installer_factory
@@ -1733,6 +1741,31 @@ class CatalogView(QWidget):
         """
         return teardown.CATALOG_INSTALL if self._current is not None else None
 
+    def _confirm_install_runtime(self, server_name: str) -> bool:
+        """Select or prompt for the container runtime once install folders are confirmed."""
+        from yulon import engine as engine_seam
+
+        here = self._platform_id()
+        if here == "linux" and self._select_linux_runtime is not None:
+            previous = engine_seam.configured_preference()
+            selected = self._select_linux_runtime()
+            if selected != previous:
+                self.runtime_selected.emit(selected)
+            return True
+        if here != "macos" or self._ask_macos_runtime is None:
+            return True
+        chosen = self._ask_macos_runtime(self, server_name)
+        if chosen is None:
+            return False
+        if chosen != engine_seam.configured_preference() and self._busy_check is not None:
+            reason = self._busy_check()
+            if reason is not None:
+                show_warning(self, "Cannot switch container runtime right now", reason)
+                return False
+        engine_seam.set_runtime_preference(chosen, persist=True)
+        self.runtime_selected.emit(chosen)
+        return True
+
     def start_install(self, entry: CatalogEntry) -> bool:
         """Ask for folders, then run the installer into the log panel. False if not started."""
         if self._log.running:
@@ -1755,6 +1788,8 @@ class CatalogView(QWidget):
             # build, and databases its data step may have half-replaced (T830) -- so it is never
             # run here as it is. The way out is a reset of the folder, then the plain install.
             return self._offer_start_over(entry, server_dir, client_dir)
+        if not self._confirm_install_runtime(entry.name):
+            return False
         return self._run_install(
             entry, server_dir, client_dir, self._make_installer(entry), first_install=True
         )
@@ -1784,6 +1819,8 @@ class CatalogView(QWidget):
         )
         if not self._ask_yes(self, title, question):
             logger.info(f"{entry.id}: start over of {server_dir} declined; nothing changed")
+            return False
+        if not self._confirm_install_runtime(entry.name):
             return False
         engine = make(entry, server_dir, client_dir, self._make_installer(entry), expected)
         return self._run_install(
@@ -1831,6 +1868,8 @@ class CatalogView(QWidget):
             )
             if client_dir is None:
                 return False
+        if entry.install.process is None and not self._confirm_install_runtime(entry.name):
+            return False
         return self._run_install(
             entry, server_dir, client_dir, self._make_single_installer(entry), first_install=True
         )
@@ -2238,3 +2277,47 @@ def offer_a_docker_group_restart(parent: QWidget, message: str, *, failed_title:
             return True
         show_warning(parent, failed_title, message)
     return True
+
+
+MACOS_RUNTIME_TITLE = "Choose container runtime"
+MACOS_ORBSTACK_BUTTON = "Use OrbStack (Recommended)"
+MACOS_DOCKER_DESKTOP_BUTTON = "Use Docker Desktop"
+
+
+def prompt_macos_install_runtime(
+    parent: QWidget | None,
+    server_name: str,
+) -> str | None:
+    """Prompt macOS users before installing `server_name`, defaulting to OrbStack."""
+    orbstack_installed = platform.find_orbstack() is not None
+    desktop_installed = any(p.exists() for p in platform.docker_desktop_known_paths())
+    installed_hint: list[str] = []
+    if orbstack_installed:
+        installed_hint.append("OrbStack is already installed on this Mac.")
+    if desktop_installed:
+        installed_hint.append("Docker Desktop is already installed on this Mac.")
+    if not installed_hint:
+        installed_hint.append(
+            "Neither runtime is installed yet; Yu'lon can download and set up your choice."
+        )
+
+    box = FittedMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setWindowTitle(MACOS_RUNTIME_TITLE)
+    box.setText(
+        f"Which container runtime should Yu'lon use for {server_name}?\n\n"
+        "OrbStack is recommended on macOS for faster startup and lower memory use.\n\n"
+        + " ".join(installed_hint)
+    )
+    orb_btn = box.addButton(MACOS_ORBSTACK_BUTTON, QMessageBox.ButtonRole.AcceptRole)
+    dd_btn = box.addButton(MACOS_DOCKER_DESKTOP_BUTTON, QMessageBox.ButtonRole.ActionRole)
+    cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+    box.setDefaultButton(orb_btn)
+    box.setEscapeButton(cancel_btn)
+    box.exec()
+    clicked = box.clickedButton()
+    if clicked is orb_btn:
+        return "orbstack"
+    if clicked is dd_btn:
+        return "docker-desktop"
+    return None

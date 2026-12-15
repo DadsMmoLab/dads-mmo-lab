@@ -19,11 +19,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from yulon import docker, platform, single_network
+from yulon import docker, forgetting, platform, single_network
 from yulon.catalog import composegen
 from yulon.catalog.catalog import SingleEntry
 from yulon.catalog.single_install import container_parts, missing_ready_lines
 from yulon.log import get_logger
+from yulon.said import SaidByYulon
 
 logger = get_logger(__name__)
 
@@ -37,7 +38,7 @@ UNKNOWN = "unknown"
 """The four statuses `status()` answers, in the words `DadcraftRealmBadge` already draws."""
 
 
-class SingleServerError(RuntimeError):
+class SingleServerError(RuntimeError, SaidByYulon):
     """A start or stop refused or failed; the message is the sentence a player reads."""
 
 
@@ -117,13 +118,20 @@ class SingleController:
             self.entry.id, self.server_dir, platform_id=self._seams.platform_id
         )
 
+    def _refuse_engine_mismatch(self) -> None:
+        sentence = forgetting.engine_sentence(self.server_dir)
+        if sentence is not None:
+            raise SingleServerError(sentence)
+
     def status(self) -> str:
         """`running` once every ready line is in this run's log, else what Docker says.
 
         `starting` covers both a container that has not listened yet and one in restart
         backoff; `stopped` is a container that is not there or not running; `unknown` is
-        a daemon that would not answer, which is never read as stopped.
+        a daemon that would not answer (or an engine mismatch), which is never read as stopped.
         """
+        if forgetting.engine_sentence(self.server_dir) is not None:
+            return UNKNOWN
         state = self._seams.state_of(self.container)
         if state.missing or state.status in ("exited", "dead", "created"):
             return STOPPED
@@ -146,6 +154,7 @@ class SingleController:
         `account` and `client_dir` are the process runtime's (`SingleServer`): a container
         server reads neither, since its client names the account at its own login.
         """
+        self._refuse_engine_mismatch()
         held = [
             name
             for name in self._seams.port_conflicts(self.entry.host_ports())
@@ -170,6 +179,7 @@ class SingleController:
         two folders of one game share the container name, and the running one may be
         the other folder's.
         """
+        self._refuse_engine_mismatch()
         if self.status() == STOPPED:
             return False
         if not self.is_ours():
@@ -189,6 +199,7 @@ class SingleController:
 
         `cancel` is not read (`follows_with_cancel` is False): the panel ends the child.
         """
+        self._refuse_engine_mismatch()
         return self._seams.follow(self.container)
 
     def session_account(self) -> str | None:

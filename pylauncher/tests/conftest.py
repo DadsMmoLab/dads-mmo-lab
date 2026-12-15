@@ -596,6 +596,8 @@ def _no_docker_is_installed_on_this_linux_box(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(platform, "_docker_desktop_paths", lambda: ())
     monkeypatch.setattr(platform, "_docker_snap_paths", lambda: ())
     monkeypatch.setattr(platform, "_docker_rootless_paths", lambda: ())
+    monkeypatch.setattr(platform, "_user_rootless_unit_paths", lambda _home=None: ())
+    monkeypatch.setattr(platform, "_rootless_socket_without_system_socket", lambda: False)
     monkeypatch.setattr(platform, "_docker_cli_context", lambda: None)
 
 
@@ -638,24 +640,31 @@ def _each_test_starts_with_no_unread_container_on_file(monkeypatch: pytest.Monke
 @pytest.fixture(autouse=True)
 def _engine_switch_never_leaks_between_tests(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
-) -> None:
+) -> Iterator[None]:
     """A developer shell with `YULON_ENGINE=podman` must not redden golden tests (T887r2).
 
-    Clears the switch and any ambient `DOCKER_HOST` and resets the cached answer
-    before every test, so each test selects its engine explicitly. `apply_docker_host()`
-    writes `os.environ` directly (that is how children inherit it), bypassing
-    `monkeypatch` tracking, so without the `DOCKER_HOST` clear one test's socket
-    export would answer `resolve()` for every later test. `monkeypatch` restores
-    the shell's values afterwards; `_reset_for_tests` forgets the cache on both sides.
-    Integration tests reach the real daemon through `DOCKER_HOST`, so it is left
-    alone for them (T887r3).
+    Clears the switch and any ambient `DOCKER_HOST` / `DOCKER_CONTEXT` and resets
+    the cached answer before and after every test, so each test selects its engine
+    explicitly. `apply_docker_host()` writes `os.environ` directly (that is how
+    children inherit it), bypassing `monkeypatch` tracking, so `_reset_for_tests`
+    removes any `DOCKER_HOST` Yu'lon itself exported on teardown. Integration
+    tests reach the real daemon through `DOCKER_HOST`, so it is left alone for
+    them (T887r3).
     """
     from yulon import engine
 
     monkeypatch.delenv("YULON_ENGINE", raising=False)
     if request.node.get_closest_marker("integration") is None:
         monkeypatch.delenv("DOCKER_HOST", raising=False)
+        monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+        monkeypatch.setattr(engine, "_ambient_orbstack_installed", lambda: False)
+        monkeypatch.setattr(engine, "_ambient_rootless_installed", lambda: False)
+        monkeypatch.setattr(engine, "_ambient_system_docker_installed", lambda: True)
     engine._reset_for_tests()
+    try:
+        yield
+    finally:
+        engine._reset_for_tests()
 
 
 @pytest.fixture(scope="session")

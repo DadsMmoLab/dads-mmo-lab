@@ -2278,7 +2278,7 @@ def _probe_client(db_container: str, candidates: tuple[str, ...]) -> str | None:
             # different daemon than the statements do, silently answers "no
             # mariadb here", and every statement then names a binary the real
             # container does not have.
-            env=runner.child_env(dict(os.environ)),
+            env=runner.child_env(platform.docker_env() or dict(os.environ)),
             creationflags=runner.creationflags(),
             timeout=_CLIENT_PROBE_TIMEOUT_SECONDS,
         )
@@ -2330,9 +2330,10 @@ def mysql_env(root_password: RootPassword, wsl_distro: str | None = None) -> dic
         # authentication failure against a perfectly healthy database.
         # `wsl_env()` names it in WSLENV, which is what carries it across.
         return platform.wsl_env({"MYSQL_PWD": root_password})
-    env = dict(os.environ)
-    env["MYSQL_PWD"] = root_password
-    return env
+    return platform.docker_env({"MYSQL_PWD": root_password}) or {
+        **os.environ,
+        "MYSQL_PWD": root_password,
+    }
 
 
 # ------------------------------------------------------------------- seams
@@ -2633,7 +2634,7 @@ class DockerSql:
             return self.schemas[db]
         except KeyError:
             raise ApplyRefusal(
-                f"this server has no {db} database; it has " f"{', '.join(sorted(self.schemas))}"
+                f"this server has no {db} database; it has {', '.join(sorted(self.schemas))}"
             ) from None
 
 
@@ -2996,8 +2997,7 @@ def take_back_file(
         path.unlink()
     except OSError as exc:
         log.client_left_behind.append(
-            f"{named} (Yu'lon could not delete it: "
-            f"{exc} — close the game and delete it by hand)"
+            f"{named} (Yu'lon could not delete it: {exc} — close the game and delete it by hand)"
         )
         _aside_kept(aside, path, "that name still holds the file above", log)
         return "kept"

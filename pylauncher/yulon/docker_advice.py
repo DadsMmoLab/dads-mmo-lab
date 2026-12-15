@@ -22,7 +22,7 @@ Host = Literal["windows", "macos", "linux", "deck"]
 Problem = Literal[
     "missing", "not-running", "not-answering", "permission", "removed", "wsl", "unknown"
 ]
-Action = Literal["open-desktop", "reinstall-deck"]
+Action = Literal["open-desktop", "open-orbstack", "start-rootless", "reinstall-deck"]
 
 UNKNOWN_TITLE = "Yu'lon can't ask Docker about this server right now"
 """The banner's title, the launcher window's banner, and what STATUS UNKNOWN stands for."""
@@ -30,6 +30,26 @@ UNKNOWN_TITLE = "Yu'lon can't ask Docker about this server right now"
 _DESKTOP_NOT_RUNNING = (
     "Docker Desktop isn't running. Open it and wait until it says Engine running; "
     "Yu'lon checks again every few seconds."
+)
+_ORBSTACK_NOT_RUNNING = (
+    "OrbStack isn't running. Open OrbStack and wait until Docker is running; "
+    "Yu'lon checks again every few seconds."
+)
+_ORBSTACK_MISSING = (
+    "OrbStack could not be found on this Mac. Install OrbStack (or switch to Docker Desktop in "
+    "Settings), open it once, and try again."
+)
+_ORBSTACK_PERMISSION = (
+    "OrbStack didn't let Yu'lon connect to its Docker socket. Quit OrbStack, open it again, "
+    "and press Try again."
+)
+_ROOTLESS_NOT_RUNNING = (
+    "Docker Rootless is installed on this computer but isn't running right now. "
+    "Start it here or in Settings; Yu'lon checks again every few seconds."
+)
+_ROOTLESS_PERMISSION = (
+    "Docker Rootless didn't let Yu'lon connect to its user socket. Start it again here "
+    "or in Settings, then press Try again."
 )
 _ENGINE_NOT_RUNNING = (
     "Docker is installed but not running. Restart the computer, or run this in a terminal:\n"
@@ -138,6 +158,8 @@ _DESKTOP_ENGINE_PIPES = (
     ".docker/run/docker.sock",
     ".docker%2frun%2fdocker.sock",
     "docker.raw.sock",
+    ".orbstack/run/docker.sock",
+    ".orbstack%2frun%2fdocker.sock",
 )
 """Docker Desktop's engine pipes (Windows) and sockets (macOS: `~/.docker/run/docker.sock`,
 `…/com.docker.docker/Data/docker.raw.sock`), plain and as the CLI URL-encodes them in its API
@@ -207,10 +229,31 @@ def advise(problem: Problem, host: Host, *, distro: str | None = None) -> Advice
 
 
 def _banner(problem: Problem, host: Host, *, distro: str | None = None) -> Advice:
+    from yulon import engine as engine_seam
+
+    active_engine = engine_seam.resolve()
     desktop = host in ("windows", "macos")
     if problem == "wsl":
         body = _WSL_NOT_RUNNING.format(distro=distro) if distro else _WSL_UNNAMED
         return Advice(UNKNOWN_TITLE, body, None)
+    if host == "macos" and active_engine == "orbstack":
+        if problem in ("missing", "removed"):
+            return Advice(UNKNOWN_TITLE, _ORBSTACK_MISSING, "open-orbstack")
+        if problem == "unknown":
+            return Advice(UNKNOWN_TITLE, _UNKNOWN, None)
+        if problem == "permission":
+            return Advice(UNKNOWN_TITLE, _ORBSTACK_PERMISSION, "open-orbstack")
+        return Advice(UNKNOWN_TITLE, _ORBSTACK_NOT_RUNNING, "open-orbstack")
+    if host in ("linux", "deck") and active_engine == "docker-rootless":
+        if problem in ("missing", "removed"):
+            if host == "deck":
+                return Advice(UNKNOWN_TITLE, platform.STEAMOS_DOCKER_GONE_HELP, "reinstall-deck")
+            return Advice(UNKNOWN_TITLE, platform.DOCKER_MISSING_ON_LINUX, None)
+        if problem == "unknown":
+            return Advice(UNKNOWN_TITLE, _UNKNOWN, None)
+        if problem == "permission":
+            return Advice(UNKNOWN_TITLE, _ROOTLESS_PERMISSION, "start-rootless")
+        return Advice(UNKNOWN_TITLE, _ROOTLESS_NOT_RUNNING, "start-rootless")
     if problem in ("missing", "removed"):
         if host == "deck":
             return Advice(UNKNOWN_TITLE, platform.STEAMOS_DOCKER_GONE_HELP, "reinstall-deck")
