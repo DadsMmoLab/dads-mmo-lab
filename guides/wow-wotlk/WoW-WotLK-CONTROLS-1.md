@@ -350,6 +350,51 @@ docker exec -i $DB mysql -uroot -ppassword < ~/wow-backup-20260506.sql
 
 Replace `20260506` with the date in your backup filename.
 
+### 🤖 Automatic Background Backups (optional)
+
+If you would rather not remember to back up by hand, `wow-manage.sh` can do it
+for you in the background:
+
+1. Start `wow-manage.sh`.
+2. Choose **Server Maintenance**.
+3. Choose **A) Automatic background backups**, then **E** to turn it on.
+
+This starts a small helper container called `ac-db-backup`. It uses the same
+`mysql:8.4` image your database already uses, so there is nothing to build or
+compile. Once an hour it saves a `.sql.gz` file for each database in your
+server's `sql_scripts/backups` folder, with names like
+`20260704_133000_acore_characters_timer.sql.gz`.
+
+It also takes one last quick `_stop.sql.gz` backup when it shuts down — for
+example when you turn it off here, or when you stop the whole server with
+`docker compose down`. It keeps the newest 3 backups for each database and
+cleans up older ones each time it runs, even if the server has been switched
+off for weeks.
+
+When enabled, the manager writes a dedicated drop-in file
+`$SERVER_DIR/docker-compose.override-ac-db-backup.yml` and registers it via a
+single-line `COMPOSE_FILE` entry in `$SERVER_DIR/.env` (preserving any existing
+`COMPOSE_FILE` entries). It does **not** change your main
+`docker-compose.override.yml`. It backs up `.env` to `.env.bak` before editing
+and rolls back if validation fails.
+
+To restore one of these backups, go back to **Server Maintenance** and choose
+**3) Restore / import a backup**. Pick the file from the list; the manager reads
+the database name from the filename for you.
+
+> 🔧 **Troubleshooting:** If the backup helper is not shown as running, check
+> that your database container is healthy and look at the helper's messages:
+>
+> ```bash
+> cd ~/wow-server-playerbots
+> docker compose logs ac-db-backup
+> ```
+>
+> Use your actual server folder name (`wow-server`, `wow-server-npcbots`, or
+> `wow-server-playerbots`). Choose **D** in the same menu to turn automatic
+> backups off — it saves a final backup first, removes the drop-in override and
+> its `.env` registration (and keeps your saved `.sql.gz` files).
+
 ---
 
 ## ➡️ Continue to Part 2

@@ -7909,6 +7909,7 @@ menu_server_maintenance() {
         printf "  ${WHITE}8)${RST} Update AzerothCore\n"
         printf "  ${WHITE}9)${RST} Update all installed modules\n"
         printf "  ${WHITE}M)${RST} Move server files to a new location\n"
+        printf "  ${WHITE}A)${RST} Automatic background backups\n"
         printf "  ${GOLD}──────────────────────────────────────────────────${RST}\n"
         printf "  ${DIM}  [ENTER] Back${RST}\n"
 
@@ -7932,8 +7933,9 @@ menu_server_maintenance() {
             8) update_azerothcore; press_enter ;;
             9) update_all_modules; press_enter ;;
             m) move_server_files; press_enter ;;
+            a) _maintenance_auto_backup ;;
             "") return ;;
-            *) print_warning "Enter 1-9, M, or ENTER to go back."; press_enter ;;
+            *) print_warning "Enter 1-9, M, A, or ENTER to go back."; press_enter ;;
         esac
     done
 }
@@ -8018,15 +8020,16 @@ _maintenance_import() {
     # Determine target database from filename
     local target_db=""
     local fname; fname="$(basename "$chosen_file")"
-    if [[ "$fname" == *acore_world* ]];      then target_db="acore_world"
-    elif [[ "$fname" == *acore_characters* ]]; then target_db="acore_characters"
-    elif [[ "$fname" == *acore_auth* ]];       then target_db="acore_auth"
+    if [[ "$fname" == *acore_world* ]];       then target_db="acore_world"
+    elif [[ "$fname" == *acore_characters* ]];  then target_db="acore_characters"
+    elif [[ "$fname" == *acore_auth* ]];        then target_db="acore_auth"
+    elif [[ "$fname" == *acore_playerbots* ]];  then target_db="acore_playerbots"
     fi
 
     if [ -z "$target_db" ]; then
-        printf "\n  ${WHITE}Target database (acore_world / acore_characters / acore_auth): ${RST}"
+        printf "\n  ${WHITE}Target database (acore_world / acore_characters / acore_auth / acore_playerbots): ${RST}"
         read -r target_db
-        if [[ ! "$target_db" =~ ^acore_(world|characters|auth)$ ]]; then
+        if [[ ! "$target_db" =~ ^acore_(world|characters|auth|playerbots)$ ]]; then
             print_error "Invalid database name."; press_enter; return
         fi
     fi
@@ -8068,6 +8071,570 @@ _maintenance_import() {
             print_error "Restore failed. Check the file and try again."
         fi
     fi
+    press_enter
+}
+
+# ─────────────────────────────────────────────────────────────
+# AUTOMATIC BACKGROUND BACKUPS (optional sidecar)
+# ─────────────────────────────────────────────────────────────
+# Quote a value for a YAML single-quoted scalar (double any inner quotes).
+_auto_backup_yaml_quote() {
+    local value="$1"
+    # Double single quotes for YAML, and dollars for Compose interpolation.
+    value="${value//\'/\'\'}"
+    value="${value//\$/\$\$}"
+    printf "'%s'" "$value"
+}
+
+# Name of the dedicated backup drop-in registered through COMPOSE_FILE.
+_AUTO_BACKUP_OVERRIDE_NAME="docker-compose.override-ac-db-backup.yml"
+
+# Strip leading/trailing whitespace, surrounding quotes and any trailing
+# inline comment from a value read out of .env.
+_auto_backup_clean_env_value() {
+    local value="$1"
+    value="${value#"${value%%[![:space:]]*}"}"
+
+    case "$value" in
+        \"*)
+            value="${value#\"}"
+            if [[ "$value" == *\"* ]]; then
+                value="${value%%\"*}"
+            else
+                value="${value%%[[:space:]]#*}"
+                value="${value%%#*}"
+                value="${value%"${value##*[![:space:]]}"}"
+            fi
+            ;;
+        \'*)
+            value="${value#\'}"
+            if [[ "$value" == *\'* ]]; then
+                value="${value%%\'*}"
+            else
+                value="${value%%[[:space:]]#*}"
+                value="${value%%#*}"
+                value="${value%"${value##*[![:space:]]}"}"
+            fi
+            ;;
+        *)
+            value="${value%%[[:space:]]#*}"
+            value="${value%%#*}"
+            value="${value%"${value##*[![:space:]]}"}"
+            ;;
+    esac
+    printf '%s' "$value"
+}
+
+# Read the last KEY= line from an env file, cleaned for use in comparisons.
+_auto_backup_env_get() {
+    local key="$1" env_file="${2:-$SERVER_DIR/.env}" line
+    [ -f "$env_file" ] || return 0
+    line=$(grep -E "^[[:space:]]*${key}=" "$env_file" 2>/dev/null | tail -1) || return 0
+    line=${line#*=}
+    _auto_backup_clean_env_value "$line"
+}
+
+# Rebuild a compose path list with the configured separator. Drops empty
+# entries and duplicates, optionally removes one name and appends another.
+_auto_backup_compose_list() {
+    local list="$1" sep="$2" add="${3:-}" remove="${4:-}"
+    local out="" item found seen_item
+    local -a seen=()
+    [ -n "$sep" ] || sep=":"
+
+    while :; do
+        if [[ "$list" == *"$sep"* ]]; then
+            item="${list%%"$sep"*}"
+            list="${list#*"$sep"}"
+        else
+            item="$list"
+            list=""
+        fi
+        item="${item#"${item%%[![:space:]]*}"}"
+        item="${item%"${item##*[![:space:]]}"}"
+        if [ -n "$item" ] && [ "$item" != "$remove" ]; then
+            found=false
+            for seen_item in "${seen[@]}"; do
+                [ "$seen_item" = "$item" ] && found=true
+            done
+            if [ "$found" = false ]; then
+                seen+=("$item")
+                if [ -z "$out" ]; then out="$item"; else out="${out}${sep}${item}"; fi
+            fi
+        fi
+        [ -z "$list" ] && break
+    done
+
+    if [ -n "$add" ]; then
+        found=false
+        for seen_item in "${seen[@]}"; do
+            [ "$seen_item" = "$add" ] && found=true
+        done
+        if [ "$found" = false ]; then
+            if [ -z "$out" ]; then out="$add"; else out="${out}${sep}${add}"; fi
+        fi
+    fi
+    printf '%s' "$out"
+}
+
+_auto_backup_default_compose_file() {
+    local sep="${1:-:}" list="docker-compose.yml"
+    if [ -f "$SERVER_DIR/docker-compose.override.yml" ]; then
+        list="docker-compose.yml${sep}docker-compose.override.yml"
+    fi
+    printf '%s' "$list"
+}
+
+# Replace COMPOSE_PATH_SEPARATOR / COMPOSE_FILE with clean, unquoted lines.
+_auto_backup_env_write() {
+    local env_file="$1" sep="$2" new_cf="$3" tmp
+    tmp=$(mktemp "${env_file}.tmp.XXXXXX") || { print_error "Could not write temp .env"; return 1; }
+    if [ -f "$env_file" ]; then
+        grep -Ev '^[[:space:]]*(COMPOSE_PATH_SEPARATOR|COMPOSE_FILE)=' "$env_file" > "$tmp" 2>/dev/null || true
+    else
+        : > "$tmp"
+    fi
+    {
+        cat "$tmp"
+        printf 'COMPOSE_PATH_SEPARATOR=%s\n' "$sep"
+        printf 'COMPOSE_FILE=%s\n' "$new_cf"
+    } > "${tmp}.new" || { rm -f "$tmp" "${tmp}.new"; return 1; }
+    if [ -f "$env_file" ]; then
+        chmod --reference="$env_file" "${tmp}.new" 2>/dev/null || true
+    fi
+    mv -f "${tmp}.new" "$env_file" || { rm -f "$tmp" "${tmp}.new"; return 1; }
+    rm -f "$tmp"
+    return 0
+}
+
+# _AUTO_BACKUP_ENV_EXISTED is set by _auto_backup_env_enable so callers can
+# tell whether a failed enable should restore or delete .env.  The second flag
+# prevents a stale .env.bak from being restored when the copy itself failed.
+_AUTO_BACKUP_ENV_EXISTED=false
+_AUTO_BACKUP_ENV_BAK_CREATED=false
+
+_auto_backup_env_restore() {
+    local env_file="$SERVER_DIR/.env" existed="$1" bak_created="${2:-true}"
+    if [ "$existed" = true ]; then
+        if [ "$bak_created" = true ] && [ -f "${env_file}.bak" ]; then
+            mv -f "${env_file}.bak" "$env_file"
+        fi
+    else
+        rm -f "$env_file"
+    fi
+    return 0
+}
+
+_auto_backup_override_restore() {
+    local override_file="$SERVER_DIR/${_AUTO_BACKUP_OVERRIDE_NAME}" existed="$1"
+    if [ "$existed" = true ]; then
+        [ -f "${override_file}.bak" ] && mv -f "${override_file}.bak" "$override_file"
+    else
+        rm -f "$override_file"
+    fi
+    return 0
+}
+
+_auto_backup_restore_files() {
+    _auto_backup_env_restore "$1" "${3:-true}"
+    _auto_backup_override_restore "$2"
+}
+
+# True when the backup drop-in is actually listed in COMPOSE_FILE (.env).
+_auto_backup_env_has_override() {
+    local env_file="${1:-$SERVER_DIR/.env}" sep cf list item
+    sep=$(_auto_backup_env_get COMPOSE_PATH_SEPARATOR "$env_file")
+    [ -n "$sep" ] || sep=":"
+    cf=$(_auto_backup_env_get COMPOSE_FILE "$env_file")
+    [ -n "$cf" ] || return 1
+
+    list="$cf"
+    while :; do
+        if [[ "$list" == *"$sep"* ]]; then
+            item="${list%%"$sep"*}"
+            list="${list#*"$sep"}"
+        else
+            item="$list"
+            list=""
+        fi
+        item="${item#"${item%%[![:space:]]*}"}"
+        item="${item%"${item##*[![:space:]]}"}"
+        [ "$item" = "$_AUTO_BACKUP_OVERRIDE_NAME" ] && return 0
+        [ -z "$list" ] && break
+    done
+    return 1
+}
+
+# Update SERVER_DIR/.env to include COMPOSE_FILE entries for backup drop-in.
+_auto_backup_env_enable() {
+    local env_file="$SERVER_DIR/.env"
+    _AUTO_BACKUP_ENV_EXISTED=false
+    _AUTO_BACKUP_ENV_BAK_CREATED=false
+    [ -f "$env_file" ] && _AUTO_BACKUP_ENV_EXISTED=true
+    if [ "$_AUTO_BACKUP_ENV_EXISTED" = true ]; then
+        cp -p "$env_file" "${env_file}.bak" || { print_error "Could not back up $env_file — nothing changed."; return 1; }
+        _AUTO_BACKUP_ENV_BAK_CREATED=true
+    fi
+
+    local sep cf new_cf
+    sep=$(_auto_backup_env_get COMPOSE_PATH_SEPARATOR "$env_file")
+    [ -n "$sep" ] || sep=":"
+    cf=$(_auto_backup_env_get COMPOSE_FILE "$env_file")
+    [ -n "$cf" ] || cf=$(_auto_backup_default_compose_file "$sep")
+    new_cf=$(_auto_backup_compose_list "$cf" "$sep" "$_AUTO_BACKUP_OVERRIDE_NAME")
+
+    _auto_backup_env_write "$env_file" "$sep" "$new_cf"
+}
+
+# Remove the backup drop-in from COMPOSE_FILE in SERVER_DIR/.env.
+_auto_backup_env_disable() {
+    local env_file="$SERVER_DIR/.env"
+    [ -f "$env_file" ] || return 0
+
+    local sep cf new_cf
+    sep=$(_auto_backup_env_get COMPOSE_PATH_SEPARATOR "$env_file")
+    [ -n "$sep" ] || sep=":"
+    cf=$(_auto_backup_env_get COMPOSE_FILE "$env_file")
+    [ -n "$cf" ] || return 0
+    new_cf=$(_auto_backup_compose_list "$cf" "$sep" "" "$_AUTO_BACKUP_OVERRIDE_NAME")
+    [ -n "$new_cf" ] || new_cf=$(_auto_backup_default_compose_file "$sep")
+
+    _auto_backup_env_write "$env_file" "$sep" "$new_cf"
+}
+
+_auto_backup_enable() {
+    local db_list="$1" interval="$2" min_keep="$3"
+    local override_file="$SERVER_DIR/${_AUTO_BACKUP_OVERRIDE_NAME}"
+    local env_file="$SERVER_DIR/.env"
+    local override_existed=false
+
+    # Backup existing override file if present
+    if [ -f "$override_file" ]; then
+        cp -p "$override_file" "${override_file}.bak" || { print_error "Could not back up $override_file — nothing changed."; return 1; }
+        override_existed=true
+    fi
+
+    local tmpdir; tmpdir=$(mktemp -d) || { print_error "Could not create temporary files."; return 1; }
+    local script_file="$tmpdir/backup.sh"
+
+    cat > "$script_file" <<'SIDECAR'
+set -u
+
+MYSQL_HOST="${MYSQL_HOST:-ac-database}"
+MYSQL_USER="${MYSQL_USER:-root}"
+MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-password}"
+export MYSQL_PWD
+BACKUP_DIR="${BACKUP_DIR:-/backups}"
+BACKUP_DATABASES="${BACKUP_DATABASES:-acore_auth acore_characters}"
+BACKUP_INTERVAL="${BACKUP_INTERVAL:-3600}"
+MIN_KEEP="${MIN_KEEP:-3}"
+
+case "$BACKUP_INTERVAL" in ''|*[!0-9]*) BACKUP_INTERVAL=3600 ;; esac
+case "$MIN_KEEP" in ''|*[!0-9]*) MIN_KEEP=3 ;; esac
+[ "$BACKUP_INTERVAL" -lt 60 ] && BACKUP_INTERVAL=60
+[ "$MIN_KEEP" -lt 1 ] && MIN_KEEP=1
+
+STOPPING=0
+SLEEP_PID=""
+
+log() { printf '[ac-db-backup] %s\n' "$*"; }
+
+wait_for_db() {
+    log "Waiting for database at ${MYSQL_HOST}..."
+    while [ "$STOPPING" -eq 0 ]; do
+        if mysqladmin --host="$MYSQL_HOST" --user="$MYSQL_USER" --protocol=TCP ping --silent >/dev/null 2>&1; then
+            log "Database is reachable."
+            return 0
+        fi
+        sleep 5
+    done
+    return 1
+}
+
+prune_db() {
+    db="$1"
+    find "$BACKUP_DIR" -maxdepth 1 -type f \
+        \( -name "*_${db}_timer.sql.gz" -o -name "*_${db}_stop.sql.gz" \) \
+        -printf '%T@ %p\n' 2>/dev/null \
+        | sort -rn \
+        | tail -n +$((MIN_KEEP + 1)) \
+        | cut -d' ' -f2- \
+        | while IFS= read -r old; do
+              rm -f "$old"
+          done
+    return 0
+}
+
+take_backup() {
+    db="$1"
+    kind="$2"
+    ts=""
+    file=""
+    tmpfile=""
+    attempt=0
+    while [ "$attempt" -lt 5 ]; do
+        ts=$(date +%Y%m%d_%H%M%S)
+        file="${BACKUP_DIR}/${ts}_${db}_${kind}.sql.gz"
+        [ -e "$file" ] || break
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+    tmpfile="${file}.tmp.$$"
+    if ( set -o pipefail
+         mysqldump --host="$MYSQL_HOST" --user="$MYSQL_USER" --protocol=TCP \
+              --single-transaction --routines --events --triggers --hex-blob \
+              "$db" 2>/dev/null | gzip -c > "$tmpfile"
+       ) && [ -s "$tmpfile" ]; then
+        mv -f "$tmpfile" "$file"
+        log "Saved ${file##*/}"
+        return 0
+    fi
+    rm -f "$tmpfile"
+    log "WARNING: backup of ${db} (${kind}) failed"
+    return 1
+}
+
+backup_all() {
+    kind="$1"
+    db=""
+    rc=0
+    for db in $BACKUP_DATABASES; do
+        take_backup "$db" "$kind" || rc=1
+        prune_db "$db"
+    done
+    return "$rc"
+}
+
+on_term() {
+    [ "$STOPPING" -eq 1 ] && return
+    STOPPING=1
+    log "Shutdown requested — taking final backups..."
+    [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null
+    backup_all stop || true
+    log "Final backups saved. Goodbye."
+    exit 0
+}
+
+trap on_term TERM INT
+
+mkdir -p "$BACKUP_DIR"
+for db in $BACKUP_DATABASES; do prune_db "$db"; done
+
+if wait_for_db; then
+    backup_all timer || true
+fi
+
+while [ "$STOPPING" -eq 0 ]; do
+    sleep "$BACKUP_INTERVAL" &
+    SLEEP_PID=$!
+    wait "$SLEEP_PID" 2>/dev/null || true
+    SLEEP_PID=""
+    [ "$STOPPING" -eq 1 ] && break
+    if mysqladmin --host="$MYSQL_HOST" --user="$MYSQL_USER" --protocol=TCP ping --silent >/dev/null 2>&1; then
+        backup_all timer || true
+    else
+        log "Database not reachable yet — will retry next timer."
+    fi
+done
+SIDECAR
+
+    local pw_q db_q
+    pw_q=$(_auto_backup_yaml_quote "$DB_ROOT_PASSWORD")
+    db_q=$(_auto_backup_yaml_quote "$db_list")
+
+    # Write the dedicated override file
+    {
+        printf 'services:\n'
+        printf '  ac-database:\n'
+        printf '    stop_grace_period: 15s\n'
+        printf '  ac-db-backup:\n'
+        printf '    image: mysql:8.4\n'
+        printf '    container_name: ac-db-backup\n'
+        printf '    user: "0:0"\n'
+        printf '    restart: unless-stopped\n'
+        printf '    depends_on:\n'
+        printf '      - ac-database\n'
+        printf '    environment:\n'
+        printf '      MYSQL_HOST: "ac-database"\n'
+        printf '      MYSQL_ROOT_PASSWORD: %s\n' "$pw_q"
+        printf '      BACKUP_DIR: "/backups"\n'
+        printf '      BACKUP_DATABASES: %s\n' "$db_q"
+        printf '      BACKUP_INTERVAL: "%s"\n' "$interval"
+        printf '      MIN_KEEP: "%s"\n' "$min_keep"
+        printf '    volumes:\n'
+        printf '      - ./sql_scripts/backups:/backups\n'
+        printf '    entrypoint: ["/bin/sh", "-c"]\n'
+        printf '    command:\n'
+        printf '      - |\n'
+        sed 's/\$/$$/g; s/^/        /; s/[[:space:]]*$//' "$script_file"
+        printf '    stop_grace_period: 60s\n'
+    } > "$override_file"
+
+    if ! mkdir -p "$SERVER_DIR/sql_scripts/backups"; then
+        print_error "Could not create $SERVER_DIR/sql_scripts/backups"
+        _auto_backup_override_restore "$override_existed"
+        rm -rf "$tmpdir"
+        return 1
+    fi
+
+    # Update .env to register the override file
+    print_info "Updating $env_file (COMPOSE_FILE) to register ${_AUTO_BACKUP_OVERRIDE_NAME}..."
+    if ! _auto_backup_env_enable; then
+        print_error "Could not update $env_file — rolling back."
+        _auto_backup_restore_files "$_AUTO_BACKUP_ENV_EXISTED" "$override_existed" "$_AUTO_BACKUP_ENV_BAK_CREATED"
+        rm -rf "$tmpdir"
+        return 1
+    fi
+
+    # Validate
+    if ! (cd "$SERVER_DIR" && docker compose config >/dev/null 2>&1); then
+        print_error "The updated compose config did not validate. Rolling back."
+        # Restore a pre-existing .env; remove one we just created.
+        _auto_backup_env_restore "$_AUTO_BACKUP_ENV_EXISTED" "$_AUTO_BACKUP_ENV_BAK_CREATED"
+        _auto_backup_override_restore "$override_existed"
+        rm -rf "$tmpdir"
+        return 1
+    fi
+    rm -f "${override_file}.bak" "${env_file}.bak" 2>/dev/null || true
+    rm -rf "$tmpdir"
+
+    if (cd "$SERVER_DIR" && docker compose up -d ac-db-backup); then
+        print_success "Automatic background backups are ON."
+        print_info "Databases covered: $db_list"
+        print_info "Snapshots land in: $SERVER_DIR/sql_scripts/backups"
+    else
+        print_error "The sidecar was configured but did not start."
+        print_info "Try: cd \"$SERVER_DIR\" && docker compose logs ac-db-backup"
+    fi
+}
+
+_auto_backup_disable() {
+    local override_file="$SERVER_DIR/${_AUTO_BACKUP_OVERRIDE_NAME}"
+    local env_file="$SERVER_DIR/.env"
+    local env_existed=false override_existed=false
+
+    # Back up both files before changing anything so a failed validation can
+    # put the installation back exactly as it was.
+    if [ -f "$env_file" ]; then
+        cp -p "$env_file" "${env_file}.bak" || { print_error "Could not back up $env_file — nothing changed."; return 1; }
+        env_existed=true
+    fi
+    if [ -f "$override_file" ]; then
+        if ! cp -p "$override_file" "${override_file}.bak"; then
+            print_error "Could not back up $override_file — nothing changed."
+            [ "$env_existed" = true ] && rm -f "${env_file}.bak"
+            return 1
+        fi
+        override_existed=true
+    fi
+
+    local cid
+    cid=$(cd "$SERVER_DIR" && docker compose ps -q ac-db-backup 2>/dev/null | head -1)
+    print_info "Stopping ac-db-backup (it saves one final *_stop.sql.gz per database)..."
+    if [ -n "$cid" ]; then
+        (cd "$SERVER_DIR" && docker compose stop -t 60 ac-db-backup) >/dev/null 2>&1 || \
+            print_warning "Compose stop had an issue — checking the container directly."
+        (cd "$SERVER_DIR" && docker compose rm -f ac-db-backup) >/dev/null 2>&1 || true
+    elif docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx 'ac-db-backup'; then
+        docker stop -t 60 ac-db-backup >/dev/null 2>&1 || true
+        docker rm -f ac-db-backup >/dev/null 2>&1 || true
+    else
+        print_info "No ac-db-backup container was running."
+    fi
+
+    # Remove from .env
+    if ! _auto_backup_env_disable; then
+        print_error "Failed to update $env_file — rolling back."
+        _auto_backup_restore_files "$env_existed" "$override_existed"
+        return 1
+    fi
+
+    # Delete override file
+    if [ -f "$override_file" ]; then
+        if ! rm -f "$override_file"; then
+            print_error "Could not remove $override_file — rolling back."
+            _auto_backup_restore_files "$env_existed" "$override_existed"
+            return 1
+        fi
+    fi
+
+    # Validate compose config still ok
+    if ! (cd "$SERVER_DIR" && docker compose config >/dev/null 2>&1); then
+        print_error "Compose config did not validate after removal. Rolling back."
+        _auto_backup_restore_files "$env_existed" "$override_existed"
+        return 1
+    fi
+
+    rm -f "${env_file}.bak" "${override_file}.bak" 2>/dev/null || true
+    print_success "Automatic background backups are OFF."
+    print_info "Your saved .sql.gz files were kept in $SERVER_DIR/sql_scripts/backups"
+}
+
+_maintenance_auto_backup() {
+    print_header
+    printf "  ${GOLD}── Automatic Background Backups ──${RST}\n\n"
+
+    if [ -z "$SERVER_DIR" ] || [ ! -f "$SERVER_DIR/docker-compose.yml" ]; then
+        print_error "No server installation found."
+        press_enter
+        return
+    fi
+
+    printf "  ${WHITE}What this helper does:${RST}\n"
+    echo "  • Adds a small sidecar container (ac-db-backup) that reuses the mysql:8.4"
+    echo "    image your database already uses. Nothing to build or compile."
+    echo "  • Once an hour it saves a .sql.gz snapshot for each database in:"
+    printf "      ${CYAN}%s${RST}\n" "$SERVER_DIR/sql_scripts/backups"
+    echo "    Names look like 20260704_133000_acore_characters_timer.sql.gz."
+    echo "  • On shutdown (including when you switch it off here) it writes one last"
+    echo "    quick ..._stop.sql.gz snapshot per database before the database stops."
+    echo "  • It keeps the newest MIN_KEEP (3) files per database and prunes older ones"
+    echo "    on every run — even if the server has been switched off for weeks."
+    echo ""
+
+    local override="$SERVER_DIR/${_AUTO_BACKUP_OVERRIDE_NAME}"
+    local backup_dir="$SERVER_DIR/sql_scripts/backups"
+    local configured="no" running="no" cid="" count="0"
+    if [ -f "$override" ] && _auto_backup_env_has_override "$SERVER_DIR/.env"; then
+        configured="yes"
+    fi
+    cid=$(cd "$SERVER_DIR" && docker compose ps -q ac-db-backup 2>/dev/null | head -1)
+    if [ -n "$cid" ] && [ "$(docker inspect -f '{{.State.Running}}' "$cid" 2>/dev/null)" = "true" ]; then
+        running="yes"
+    fi
+    if [ -d "$backup_dir" ]; then
+        count=$(find "$backup_dir" -maxdepth 1 -type f -name '*.sql.gz' 2>/dev/null | wc -l | tr -d '[:space:]')
+    fi
+
+    printf "  ${WHITE}Current status:${RST}\n"
+    printf "  ${WHITE}Configured in compose:${RST} %s\n" "$configured"
+    printf "  ${WHITE}Container running:${RST}     %s\n" "$running"
+    printf "  ${WHITE}Saved snapshots:${RST}       %s in %s\n" "$count" "$backup_dir"
+    echo ""
+
+    local db_list interval min_keep
+    if [ "$(detect_type_for "$SERVER_DIR")" = "playerbots" ]; then
+        db_list="acore_auth acore_characters acore_playerbots"
+    else
+        db_list="acore_auth acore_characters"
+    fi
+    interval="${AUTO_BACKUP_INTERVAL:-3600}"
+    min_keep="${AUTO_BACKUP_MIN_KEEP:-3}"
+    case "$interval" in ''|*[!0-9]*) interval=3600 ;; esac
+    case "$min_keep" in ''|*[!0-9]*) min_keep=3 ;; esac
+
+    printf "  ${WHITE}E)${RST} Enable / refresh automatic backups ${DIM}(updates settings if already on)${RST}\n"
+    printf "  ${WHITE}D)${RST} Disable automatic backups ${DIM}(saves a final shutdown backup)${RST}\n"
+    printf "  ${WHITE}B)${RST} Back to Server Maintenance\n"
+    echo ""
+    printf "  ${WHITE}Choice [E/D/B]: ${RST}"
+    local choice; read -r choice
+    case "${choice,,}" in
+        e) _auto_backup_enable "$db_list" "$interval" "$min_keep" ;;
+        d) _auto_backup_disable ;;
+        b|"") : ;;
+        *) print_warning "Enter E, D, or B." ;;
+    esac
     press_enter
 }
 
