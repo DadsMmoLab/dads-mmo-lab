@@ -61,6 +61,19 @@ Turns out — for a lot of classic MMOs — you can. The emulator community has 
 
 ---
 
+## 🎮 Steam Deck: No-Root Installers (survive SteamOS updates)
+
+The regular installers disable SteamOS's read-only filesystem to install Java or Docker. **SteamOS updates wipe those packages again.** The installers in [`guides/steam-deck/`](./guides/steam-deck/) never use `sudo`. Java goes into your home folder, and the servers run in **rootless podman**, which ships with SteamOS 3.5+. Install once, and it keeps working after updates.
+
+| Game | Deck installer | Root needed? |
+|------|----------------|:---:|
+| 🏃 RuneScape 2009 (SD + HD) | `install-runescape-deck.sh` | ❌ No |
+| ⚔️ WoW WotLK 3.3.5a + Playerbots | `install-wow-wotlk-deck.sh` | ❌ No |
+
+The WotLK Deck installer can also **skip the multi-hour compile** by loading images built on a PC or pulled from a registry. [📖 Steam Deck guide](./guides/steam-deck/README.md)
+
+---
+
 ## 🔥 In Progress
 
 | Game | Emulator | Status |
@@ -158,6 +171,14 @@ Turns out — for a lot of classic MMOs — you can. The emulator community has 
 |------|-------------|
 | `install-muonline.sh` | Full automated installer — one command does everything |
 | `MU-Online-HOWTO.md` | Beginner install guide — zero Linux knowledge needed |
+
+### Steam Deck — No-Root Installers (`guides/steam-deck/`)
+
+| File | What it does |
+|------|-------------|
+| `install-runescape-deck.sh` | RuneScape 2009 (SD + optional HD) without root: Java in your home folder, rootless podman MariaDB |
+| `install-wow-wotlk-deck.sh` | WotLK + Playerbots without root: rootless podman + standalone docker-compose; build locally, `--load` images built on a PC, or `--prebuilt` |
+| `README.md` | Steam Deck guide: what works, the fast-build options, Gaming Mode setup, troubleshooting |
 
 ### Windows Support (`guides/DML-Windows/`)
 
@@ -307,6 +328,8 @@ chmod +x guides/Steam-Update-Fix/fix-after-update.sh
 ```
 
 Rebuilds the pacman keyring and reinstalls Docker automatically.
+
+> 💡 Installed with the [Steam Deck no-root installers](./guides/steam-deck/README.md)? Then there's nothing to fix. They don't use Docker or pacman packages.
 
 ---
 
