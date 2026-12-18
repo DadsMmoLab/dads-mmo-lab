@@ -1,0 +1,63 @@
+# Builds the AzerothCore + mod-playerbots images used by
+# guides/steam-deck/install-wow-wotlk-deck.sh --prebuilt ghcr.io/<owner>
+# so Steam Deck users can skip the multi-hour compile.
+#
+# Run it from the Actions tab (or let the weekly schedule pick up new
+# upstream commits). After the first run, set the four ghcr.io packages
+# to "public" in the organization's Packages settings.
+name: WotLK Playerbots images (Steam Deck)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"   # weekly, Monday 04:17 UTC
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: wotlk-deck-images
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Fetch AzerothCore (Playerbot branch) + mod-playerbots
+        run: |
+          git clone --depth 1 --branch Playerbot https://github.com/mod-playerbots/azerothcore-wotlk.git ac
+          git clone --depth 1 --branch master https://github.com/mod-playerbots/mod-playerbots.git ac/modules/mod-playerbots
+          echo "AC_REV=$(git -C ac rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "PB_REV=$(git -C ac/modules/mod-playerbots rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push (one compile, four images)
+        run: |
+          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          for target in worldserver authserver db-import client-data; do
+            image="ghcr.io/${owner}/ac-wotlk-${target}"
+            docker buildx build ac \
+              -f ac/apps/docker/Dockerfile \
+              --target "$target" \
+              --build-arg USER_ID=1000 --build-arg GROUP_ID=1000 \
+              --build-arg CTOOLS_BUILD=none \
+              --build-arg CTYPE=Release \
+              --build-arg CWITH_WARNINGS=OFF \
+              --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
+              --label "org.opencontainers.image.revision=ac-${AC_REV}_pb-${PB_REV}" \
+              -t "${image}:playerbots" \
+              -t "${image}:ac-${AC_REV}_pb-${PB_REV}" \
+              --push
+          done
