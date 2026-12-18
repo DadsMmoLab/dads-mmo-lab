@@ -167,7 +167,11 @@ export DOCKER_HOST="${DOCKER_HOST:-unix://${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 export DOCKER_BUILDKIT=0 COMPOSE_BAKE=false
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 case "${1:-}" in
-    compose) shift; exec "$HERE/docker-compose" "$@" ;;
+    compose) shift
+             # Keep the podman-friendly Dockerfile in sync after `git pull`
+             # (wow-manage.sh rebuilds run `docker compose up -d --build`).
+             [ -f apps/docker/Dockerfile ] && "$HERE/dml-podman-dockerfile" . >/dev/null 2>&1
+             exec "$HERE/docker-compose" "$@" ;;
     builder) # `docker builder prune` → drop podman's build cache
              exec podman image prune --build-cache -f ;;
     *)       exec podman "$@" ;;
@@ -175,6 +179,8 @@ esac
 SHIM
     chmod 755 "$DML_BIN/docker"
     print_success "docker → podman shim installed in $DML_BIN"
+
+    install_dockerfile_helper
 
     # Short image names (e.g. `docker run alpine` in wow-manage.sh) must
     # resolve without an interactive registry prompt.
@@ -204,6 +210,39 @@ REG
         fi
     fi
     export PATH="$DML_BIN:$PATH"
+}
+
+install_dockerfile_helper() {
+    # AzerothCore's Dockerfile uses $DOCKER_USER in stages that inherit it
+    # from the 'runtime' stage without re-declaring the ARG. Docker quietly
+    # treats the empty value as root; podman/buildah refuses ("can't find
+    # uid for user :"). We generate apps/docker/Dockerfile.podman with the
+    # ARGs re-declared, leaving the upstream file untouched so `git pull`
+    # keeps working.
+    cat > "$DML_BIN/dml-podman-dockerfile" << 'HELPER'
+#!/bin/bash
+# Usage: dml-podman-dockerfile SERVER_DIR
+set -e
+dir="${1:-.}"
+src="$dir/apps/docker/Dockerfile"
+dst="$dir/apps/docker/Dockerfile.podman"
+[ -f "$src" ] || exit 0
+if [ ! -f "$dst" ] || [ "$src" -nt "$dst" ]; then
+    awk '{ print }
+         /^FROM[ \t]+runtime[ \t]+AS[ \t]+/ {
+             print "# Added by Dad'"'"'s MMO Lab (Steam Deck): re-declare for buildah"
+             print "ARG USER_ID=1000"
+             print "ARG GROUP_ID=1000"
+             print "ARG DOCKER_USER=acore"
+         }' "$src" > "$dst.tmp"
+    mv "$dst.tmp" "$dst"
+fi
+# Keep it out of `git status` / `git pull`.
+if [ -d "$dir/.git/info" ] && ! grep -qx 'apps/docker/Dockerfile.podman' "$dir/.git/info/exclude" 2>/dev/null; then
+    echo 'apps/docker/Dockerfile.podman' >> "$dir/.git/info/exclude"
+fi
+HELPER
+    chmod 755 "$DML_BIN/dml-podman-dockerfile"
 }
 
 ensure_podman_socket() {
@@ -258,6 +297,7 @@ fetch_source() {
 
 write_compose_config() {
     cd "$SERVER_DIR"
+    "$DML_BIN/dml-podman-dockerfile" "$SERVER_DIR"
 
     # Fully-qualified DB image (podman won't guess registries).
     touch .env
@@ -272,14 +312,16 @@ write_compose_config() {
 #  • userns_mode keep-id          → the container's 'acore' user (uid 1000)
 #    is YOU on the host, so files in env/dist/etc and logs stay editable.
 #  • build args                   → faster rebuilds (skip map-extractor
-#    tools, Release build, no warning spam). Used by wow-manage.sh rebuilds.
+#    tools, Release build, no warning spam, bigger compiler cache).
+#    Used by wow-manage.sh rebuilds.
 
 x-dml-build-args: &dml-build-args
   USER_ID: "1000"
   GROUP_ID: "1000"
-  CTOOLS_BUILD: "none"
+  CTOOLS_BUILD: "db-only"
   CTYPE: "Release"
   CWITH_WARNINGS: "OFF"
+  CCACHE_MAXSIZE: "5G"
 
 services:
   ac-worldserver:
@@ -288,6 +330,7 @@ services:
     userns_mode: "keep-id:uid=1000,gid=1000"
     build:
       context: .
+      dockerfile: apps/docker/Dockerfile.podman
       target: worldserver
       args: *dml-build-args
     volumes:
@@ -303,6 +346,7 @@ services:
     userns_mode: "keep-id:uid=1000,gid=1000"
     build:
       context: .
+      dockerfile: apps/docker/Dockerfile.podman
       target: authserver
       args: *dml-build-args
   ac-db-import:
@@ -311,6 +355,7 @@ services:
     userns_mode: "keep-id:uid=1000,gid=1000"
     build:
       context: .
+      dockerfile: apps/docker/Dockerfile.podman
       target: db-import
       args: *dml-build-args
   ac-client-data-init:
@@ -319,6 +364,7 @@ services:
     userns_mode: "keep-id:uid=1000,gid=1000"
     build:
       context: .
+      dockerfile: apps/docker/Dockerfile.podman
       target: client-data
       args: *dml-build-args
 OVERRIDE
@@ -347,7 +393,7 @@ images_present() {
 
 build_images() {
     print_step "STEP 3/5 — Compiling the server (the long part)"
-    echo "  Compiling on the Deck takes roughly 1.5–3 hours."
+    echo "  Compiling on the Deck takes roughly 1–2 hours."
     echo "  Using ${BUILD_CPUS} of ${_nproc} CPU threads (set DML_BUILD_CPUS to change)."
     echo "  Keep the Deck plugged in. If it's interrupted, just re-run —"
     echo "  finished steps and compiled files (ccache) are reused."
@@ -359,19 +405,23 @@ build_images() {
 
     local log="$HOME/playerbots-build.log" t
     : > "$log"
+    mkdir -p "$DML_HOME/tmp"
     cd "$SERVER_DIR"
     for t in "${TARGETS[@]}"; do
         print_info "Building $t... (log: ~/playerbots-build.log)"
         # taskset limits how many CPUs the compiler sees (nproc inside the
         # build follows the CPU affinity), which also caps parallel jobs.
-        if ! taskset -c "0-$((BUILD_CPUS - 1))" podman build \
+        # TMPDIR: rootless buildah keeps the ccache mount under $TMPDIR, and
+        # SteamOS's /tmp is RAM that's wiped on reboot — keep it on disk.
+        if ! TMPDIR="$DML_HOME/tmp" taskset -c "0-$((BUILD_CPUS - 1))" podman build \
                 --layers \
-                -f apps/docker/Dockerfile \
+                -f apps/docker/Dockerfile.podman \
                 --target "$t" \
                 --build-arg USER_ID=1000 --build-arg GROUP_ID=1000 \
-                --build-arg CTOOLS_BUILD=none \
+                --build-arg CTOOLS_BUILD=db-only \
                 --build-arg CTYPE=Release \
                 --build-arg CWITH_WARNINGS=OFF \
+                --build-arg CCACHE_MAXSIZE=5G \
                 -t "$(image_name "$t")" \
                 . >> "$log" 2>&1; then
             tail -30 "$log"
@@ -436,12 +486,27 @@ get_images() {
 first_start() {
     print_step "STEP 4/5 — First start (downloads ~1.5GB of map data)"
     cd "$SERVER_DIR"
+
+    # Friendly check: something else already on the WoW ports?
+    if ! podman ps --format '{{.Names}}' 2>/dev/null | grep -qx ac-database; then
+        local port busy=()
+        for port in 3306 3724 8085; do
+            (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && busy+=("$port")
+        done
+        if [ ${#busy[@]} -gt 0 ]; then
+            print_error "Port(s) ${busy[*]} already in use — another server or database is running."
+            echo "  Stop it first (e.g. another WoW server: podman ps / docker ps), then re-run."
+            echo "  Or move the database port: echo DOCKER_DB_EXTERNAL_PORT=3316 >> $SERVER_DIR/.env"
+            exit 1
+        fi
+    fi
+    local started_at; started_at=$(date +%s)
     docker compose up -d 2>&1 | tail -10 || die "docker compose up failed."
 
     print_info "Waiting for the world server (first start: 10–30 minutes)..."
-    local elapsed=0 timeout=2700
+    local elapsed=0 timeout=2700 since="$started_at"
     while [ $elapsed -lt $timeout ]; do
-        if podman logs ac-worldserver 2>/dev/null | grep -q 'ready\.\.\.'; then
+        if podman logs --since "$since" ac-worldserver 2>/dev/null | grep -q 'ready\.\.\.'; then
             echo ""
             print_success "Azeroth is READY! ⚔️"
             return 0
@@ -493,6 +558,8 @@ if ! curl -fsS --max-time 3 --unix-socket "\$SOCK" http://d/_ping >/dev/null 2>&
 fi
 
 cd "\$SERVER_DIR" || { echo "  ❌ \$SERVER_DIR missing"; sleep 15; exit 1; }
+# podman keeps logs across restarts — only look at this launch's lines.
+STARTED_AT=\$(date +%s)
 if ! docker compose up -d >> "\$LOGFILE" 2>&1; then
     echo "  ❌ Failed to start. Log: \$LOGFILE"
     tail -15 "\$LOGFILE"; sleep 30; exit 1
@@ -500,7 +567,7 @@ fi
 
 echo "  Waiting for Azeroth to wake up (first launch 5–15 min, then ~1 min)..."
 for _ in \$(seq 1 180); do
-    podman logs ac-worldserver 2>/dev/null | grep -q 'ready\.\.\.' && { READY=1; break; }
+    podman logs --since "\$STARTED_AT" ac-worldserver 2>/dev/null | grep -q 'ready\.\.\.' && { READY=1; break; }
     printf "."; sleep 5
 done
 echo ""
@@ -594,7 +661,9 @@ main() {
     check_system
     if [ "$MODE" = "export" ]; then
         # PC-side helper: build the images and save them for a Deck.
+        mkdir -p "$DML_BIN"; install_dockerfile_helper
         fetch_source
+        "$DML_BIN/dml-podman-dockerfile" "$SERVER_DIR"
         images_present || build_images
         export_images
         exit 0

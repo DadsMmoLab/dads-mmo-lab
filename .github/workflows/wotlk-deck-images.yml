@@ -52,7 +52,7 @@ jobs:
               -f ac/apps/docker/Dockerfile \
               --target "$target" \
               --build-arg USER_ID=1000 --build-arg GROUP_ID=1000 \
-              --build-arg CTOOLS_BUILD=none \
+              --build-arg CTOOLS_BUILD=db-only \
               --build-arg CTYPE=Release \
               --build-arg CWITH_WARNINGS=OFF \
               --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \

@@ -68,14 +68,14 @@ The server is C++ and has to be compiled with mod-playerbots. You have three way
 
 | Option | Command | Time on Deck |
 |--------|---------|--------------|
-| **A. Build on the Deck** (default) | `./install-wow-wotlk-deck.sh` | ~1.5–3 h |
+| **A. Build on the Deck** (default) | `./install-wow-wotlk-deck.sh` | ~1–2 h (estimate) |
 | **B. Build on a Linux PC, copy to the Deck** | PC: `./install-wow-wotlk-deck.sh --export wotlk-images.tar`<br>Deck: `./install-wow-wotlk-deck.sh --load wotlk-images.tar` | minutes |
 | **C. Download prebuilt images** | `./install-wow-wotlk-deck.sh --prebuilt ghcr.io/OWNER` | minutes |
 
 The installer already makes option A quicker than the regular installer:
 - It skips the map-extractor tools. They aren't needed, because the server downloads ready-made map data.
 - It builds `Release` with compiler warnings off.
-- It keeps the compiler cache, so after an update only the files that changed get recompiled.
+- It keeps a 5 GB compiler cache on disk (the default is 1 GB, which is too small for Playerbots). After an update or a module change, unchanged files are reused instead of recompiled.
 - It uses all but 2 CPU threads, so the Deck stays responsive and doesn't run out of RAM. Change this with `DML_BUILD_CPUS=8 ./install-wow-wotlk-deck.sh`.
 
 If the build gets interrupted, run the installer again. It picks up where it stopped.
